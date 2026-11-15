@@ -4,6 +4,8 @@
 
 Shipped through feature 06. The working system is the v2 Chrome extension + PyQt6 desktop app, with in-app training, a model browser, score sort for finding labeling errors, and a double-clickable `Hush.app` launcher on macOS. See `README.md` for how to use it.
 
+Next is feature 07, the phone remote. Its sketch and plan are written and approved, but implementation hasn't started. Phase 1 of the plan fixes the hot-swap open item below.
+
 ## Feature index
 
 | # | Feature | Sketch | Plan | Notes |
@@ -14,6 +16,7 @@ Shipped through feature 06. The working system is the v2 Chrome extension + PyQt
 | 04 | Bulk capture, in-app training, model browser, CLIP (v2.1) | covered by `03extension_sketch.md` | `04training_ui_plan.md` | `04training_ui_notes.md` |
 | 05 | Fish for labeling errors: score sort (v2.2) | — | `05label_errors_plan.md` | `05label_errors_notes.md` |
 | 06 | `Hush.app` macOS launcher | — | — | `06macos_app_notes.md` |
+| 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | — |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 
