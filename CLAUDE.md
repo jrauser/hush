@@ -2,6 +2,14 @@
 
 **Start every session by reading `plans/STATUS.md`**: where the work stands, where things are, the decisions made so far, and the open items. 
 
+# Public repo
+
+This repo is public on GitHub and may have real users who run `main`.
+
+* Keep `main` working. Do feature work on a branch, and merge only after it has been verified in the real app, not just by tests.
+* Changes that affect users (CLI options, settings, database schema, the extension) need a README update and must not break an existing `hush.db` or trained models.
+* Never commit personal data: `hush.db`, `screenshots/`, `models/` and logs stay gitignored.
+
 # Communicate
 
 If you're not sure about something ask me.  Don't be afraid to push back if you think I'm on the wrong track.
