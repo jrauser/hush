@@ -1,6 +1,6 @@
 # Hush v2.0 Plan
 
-**Status:** COMPLETE through v2.0.  Further work superceded by plan_v2.1.md.
+**Status:** COMPLETE through v2.0.  Further work superseded by `04training_ui_plan.md`.
 
 ---
 

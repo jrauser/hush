@@ -1,8 +1,12 @@
-** Communicate **
+# Overview
+
+**Start every session by reading `plans/STATUS.md`**: where the work stands, where things are, the decisions made so far, and the open items. 
+
+# Communicate
 
 If you're not sure about something ask me.  Don't be afraid to push back if you think I'm on the wrong track.
 
-** Be a professional **
+# Be a professional 
 
 When I was an SDE, the thing I wanted most was the respect of my peers.  This meant having good software engineering hygiene and judgement.  This includes, at least:
   * Good variable/function/class names, no magic constants.
@@ -17,13 +21,17 @@ When I was an SDE, the thing I wanted most was the respect of my peers.  This me
  
   I'd like you to strive for respect in the same way.  When people read your design documents and code they think "This was written by a real pro.  I can trust this person's judgement."  Being a pro does not mean slathering on every so-called best practice in the book.  If a project can be kept simple it should be kept simple.
 
-** Documentation **
+# Documentation 
 
-* `initial_requirements.md` is the sketch of v1 the system.  `v2_requirements.md` is the sketch of v2.  These were written by a human.  Do not edit these files.
-* `plan_*.md` are agent authored plans.
-* `implementation_notes.md` is an ongoing scratchpad of interesting discoveries or deviations from the plans.  Keep this file up to date as you implement.
-* `TODO.md` is a scratchpad for bug reports and future directions.
-* After changing behavior, consider impact on `README.md` and any other documentation.
+In ./plans are a set of documents for every feature.  They are named:
+
+* NNFEATURE_sketch.md
+* NNFEATURE_plan.md
+* NNFEATURE_notes.md
+
+NN is a zero padded two digit number (e.g. 01, 02, ...), keeping the features in time order.  I write the sketch, you write the plan.  Anything we learn along the way gets recorded in the notes document.
+
+After any work, update the appropriate notes document, `README.md` if needed, and `plans/STATUS.md` wherever it no longer matches what is true. STATUS is shared: before editing it, check `git status` for uncommitted changes from another session, and ask only if there are some.
 
 ** Testing **
 

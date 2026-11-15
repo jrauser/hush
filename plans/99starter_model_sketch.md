@@ -1,7 +1,4 @@
-# Hush — TODO
-
-
-## Starter model
+# Starter model
 
 Consider committing a pre-trained `models/starter.joblib` trained on a clean
 dataset (tab-capture only, no full-screen frames).  Lets new users run the
