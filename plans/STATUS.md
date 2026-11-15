@@ -4,7 +4,7 @@
 
 Shipped through feature 06. The working system is the v2 Chrome extension + PyQt6 desktop app, with in-app training, a model browser, score sort for finding labeling errors, and a double-clickable `Hush.app` launcher on macOS. See `README.md` for how to use it.
 
-Next is feature 07, the phone remote. Its sketch and plan are written and approved, but implementation hasn't started. Phase 1 of the plan fixes the hot-swap open item below.
+Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model with the same feature extractor now swaps only the classifier, so the mute state, history and temp frames survive a mid-game model change. Phases 2–4 (correction logic, the remote server and page, missed ad and retrain) haven't started.
 
 ## Feature index
 
@@ -16,7 +16,7 @@ Next is feature 07, the phone remote. Its sketch and plan are written and approv
 | 04 | Bulk capture, in-app training, model browser, CLIP (v2.1) | covered by `03extension_sketch.md` | `04training_ui_plan.md` | `04training_ui_notes.md` |
 | 05 | Fish for labeling errors: score sort (v2.2) | — | `05label_errors_plan.md` | `05label_errors_notes.md` |
 | 06 | `Hush.app` macOS launcher | — | — | `06macos_app_notes.md` |
-| 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | — |
+| 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | `07phone_remote_notes.md` |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 
@@ -45,4 +45,4 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 
 ## Open items
 
-- **Swapping models mid-monitor resets state.** Loading a model in the model browser rebuilds the whole `FramePipeline` (`HushApp._load_model`). That reloads CLIP on the GUI thread (a freeze of a few seconds), resets the mute FSM, and leaves the old temp dir behind. If you swap while Hush has the tab muted, the FSM thinks it's unmuted and the tab stays muted until the next ad goes through a full mute/unmute cycle. The fix is to replace only the classifier and keep the extractor, FSM and history.
+- **Verify Phase 1 in the real app before merging `phone-remote`.** Start monitoring a stream and wait for Hush to mute. While it's still muted, pick a different model with the same extractor in the model browser. Expect: no freeze, the tab stays muted, and Hush unmutes on its own when content returns.

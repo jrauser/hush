@@ -111,26 +111,33 @@ def load_model(model_path: str) -> dict:
     return bundle
 
 
+DEFAULT_BUNDLE_EXTRACTOR = "resnet50"  # bundles predating the 'extractor' key
+
+
+def bundle_extractor(bundle: dict) -> str:
+    """Name of the feature extractor a model bundle was trained with."""
+    return bundle.get("extractor", DEFAULT_BUNDLE_EXTRACTOR)
+
+
 class FramePipeline:
     """Processes incoming frames: classify, update FSM, manage temp files."""
 
     def __init__(
         self,
-        model_path: str,
+        bundle: dict,
         store: LabelStore,
         screenshot_dir: str = "screenshots",
         mute_delay: int = 2,
         unmute_delay: int = 3,
     ):
+        """Args:
+            bundle: a validated model bundle, as returned by load_model().
+        """
         self.store = store
         self.screenshot_dir = screenshot_dir
         os.makedirs(screenshot_dir, exist_ok=True)
 
-        # Load model
-        bundle = load_model(model_path)
-        self._clf = bundle["classifier"]
-        self._label_map = bundle["label_map"]
-        self._ad_class = self._label_map["ad"]
+        self._set_classifier(bundle)
 
         # Feature extractor — prefer MPS (Apple Silicon) → CUDA → CPU
         if torch.backends.mps.is_available():
@@ -139,15 +146,40 @@ class FramePipeline:
             device = torch.device("cuda")
         else:
             device = torch.device("cpu")
-        self._extract = build_extractor(
-            bundle.get("extractor", "resnet50"), device
-        )
+        self.extractor_name = bundle_extractor(bundle)
+        self._extract = build_extractor(self.extractor_name, device)
 
         # FSM
         self.fsm = MuteFSM(mute_delay=mute_delay, unmute_delay=unmute_delay)
 
         # Temp directory for non-relabeled frames
         self._temp_dir = tempfile.mkdtemp(prefix="hush_v2_")
+
+    def _set_classifier(self, bundle: dict):
+        self._clf = bundle["classifier"]
+        self._label_map = bundle["label_map"]
+        self._ad_class = self._label_map["ad"]
+
+    def can_swap(self, bundle: dict) -> bool:
+        """True if the bundle's classifier can consume this pipeline's features."""
+        return bundle_extractor(bundle) == self.extractor_name
+
+    def swap_classifier(self, bundle: dict):
+        """Replace the classifier, keeping the extractor, FSM and temp frames.
+
+        Lets a new model take over mid-stream without reloading the feature
+        extractor or forgetting the current mute state.
+
+        Raises:
+            ValueError: if the bundle was trained with a different extractor,
+                since its classifier can't consume this pipeline's features.
+        """
+        if not self.can_swap(bundle):
+            raise ValueError(
+                f"Model uses extractor {bundle_extractor(bundle)!r}, "
+                f"pipeline has {self.extractor_name!r}"
+            )
+        self._set_classifier(bundle)
 
     def process_frame(
         self,

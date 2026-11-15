@@ -40,7 +40,7 @@ from PyQt6.QtWidgets import (
 )
 
 from hush.app_icon import app_icon
-from hush.frame_pipeline import FramePipeline, FrameResult
+from hush.frame_pipeline import FramePipeline, FrameResult, load_model
 from hush.label_store import LabelStore
 from hush.selection import SelectionManager
 from hush.server import HushServer, FrameData
@@ -692,9 +692,7 @@ class HushApp(QMainWindow):
         self._update_legend()
 
         # Fresh FSM + pipeline
-        if self._pipeline:
-            self._pipeline.cleanup()
-        self._history.clear()
+        self._teardown_live()
         saved_model = self._store.get_setting('active_model_path', '')
         model_path = saved_model if saved_model and os.path.isfile(saved_model) else self.args.model
         self._load_model(model_path)
@@ -712,6 +710,11 @@ class HushApp(QMainWindow):
     def _teardown_live(self):
         """Clean up live monitor state (FSM, history, temp files)."""
         if self._pipeline:
+            if self._pipeline.fsm.muted:
+                # The FSM is being discarded; don't leave the tab muted with
+                # nothing tracking it.
+                logger.info("Unmuting before discarding muted monitor state")
+                self._server.unmute()
             for result in self._history:
                 self._pipeline.delete_temp_file(result)
             self._pipeline.cleanup()
@@ -729,25 +732,43 @@ class HushApp(QMainWindow):
             return
 
         try:
-            self._pipeline = FramePipeline(
-                model_path=model_path,
-                store=self._store,
-                screenshot_dir=self.args.screenshot_dir,
-                mute_delay=self.args.mute_delay,
-                unmute_delay=self.args.unmute_delay,
-            )
+            bundle = load_model(model_path)
+            self._install_model(bundle, model_path)
             self._model_name = os.path.basename(model_path)
             self._model_path = model_path
             self._score_cache = {}
             self._sort_combo.setEnabled(True)
             self._sort_combo.setToolTip("")
             self._statusbar.showMessage(f"Model: {self._model_name}")
-            logger.info("Loaded model: %s", model_path)
             if self._mode == MODE_BULK and not self._bulk_capturing:
                 self._apply_bulk_filter(clear_selection=False)
         except Exception as e:
             logger.error("Failed to load model: %s", e)
             self._statusbar.showMessage(f"Model error: {e}")
+
+    def _install_model(self, bundle: dict, model_path: str):
+        """Put a model into service.
+
+        If the running pipeline uses the same feature extractor, only the
+        classifier is swapped: the FSM (mute state, override), frame history
+        and temp frames carry over, and the extractor isn't reloaded. That is
+        what makes swapping models mid-stream safe. Otherwise the live state
+        is torn down and a fresh pipeline is built.
+        """
+        if self._pipeline and self._pipeline.can_swap(bundle):
+            self._pipeline.swap_classifier(bundle)
+            logger.info("Swapped classifier in place: %s", model_path)
+            return
+
+        self._teardown_live()
+        self._pipeline = FramePipeline(
+            bundle=bundle,
+            store=self._store,
+            screenshot_dir=self.args.screenshot_dir,
+            mute_delay=self.args.mute_delay,
+            unmute_delay=self.args.unmute_delay,
+        )
+        logger.info("Loaded model with a new pipeline: %s", model_path)
 
     def _open_model_browser(self):
         active = self._store.get_setting(KEY_ACTIVE_MODEL, '')
@@ -1642,16 +1663,7 @@ class HushApp(QMainWindow):
     # ── Cleanup ───────────────────────────────────────────────────────────────
 
     def closeEvent(self, event):
-        # Unmute before exit if we had it muted
-        if self._pipeline and self._pipeline.fsm.muted:
-            self._server.unmute()
-
-        # Clean up temp files
-        if self._pipeline:
-            for result in self._history:
-                self._pipeline.delete_temp_file(result)
-            self._pipeline.cleanup()
-
+        self._teardown_live()  # unmutes if muted, removes temp frames
         self._server.stop()
         event.accept()
 

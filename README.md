@@ -192,6 +192,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-161 tests covering: server endpoints, WebSocket protocol, resilience/backoff,
+174 tests covering: server endpoints, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, and database operations.

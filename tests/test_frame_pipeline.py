@@ -14,7 +14,7 @@ import pytest
 import torch
 from PIL import Image
 
-from hush.frame_pipeline import FramePipeline, build_extractor
+from hush.frame_pipeline import FramePipeline, build_extractor, bundle_extractor
 from hush.label_store import LabelStore
 
 
@@ -50,6 +50,7 @@ def _make_fake_pipeline(
     pipeline._ad_class = 0
 
     # Fake extractor (just returns a dummy feature vector)
+    pipeline.extractor_name = "clip"
     pipeline._extract = MagicMock(return_value=np.zeros((1, 2048)))
 
     # Real FSM
@@ -158,6 +159,81 @@ class TestFrameStorage:
         pipeline.relabel_frame(result, "content")
         assert result.user_label == "ad"
         assert result.path == first_path
+
+
+def _make_bundle(probs, extractor="clip"):
+    """A model bundle whose classifier always returns `probs`."""
+    clf = MagicMock()
+    clf.classes_ = np.array([0, 1, 2])
+    clf.predict_proba = MagicMock(return_value=np.array([probs]))
+    return {
+        "classifier": clf,
+        "label_map": {"ad": 0, "content": 1, "neither": 2},
+        "extractor": extractor,
+    }
+
+
+AD_PROBS = [0.95, 0.03, 0.02]
+CONTENT_PROBS = [0.03, 0.95, 0.02]
+
+
+class TestBundleExtractor:
+    def test_reads_extractor_key(self):
+        assert bundle_extractor({"extractor": "clip"}) == "clip"
+
+    def test_legacy_bundle_defaults_to_resnet(self):
+        assert bundle_extractor({}) == "resnet50"
+
+
+class TestSwapClassifier:
+    def test_new_classifier_used_for_next_frame(self):
+        pipeline = _make_fake_pipeline(*CONTENT_PROBS)
+        pipeline.swap_classifier(_make_bundle(AD_PROBS))
+        result = pipeline.process_frame(_make_jpeg_bytes())
+        assert result.pred_label == "ad"
+
+    def test_mute_state_survives_swap(self):
+        pipeline = _make_fake_pipeline(*AD_PROBS, mute_delay=1)
+        pipeline.process_frame(_make_jpeg_bytes())
+        assert pipeline.fsm.muted
+
+        pipeline.swap_classifier(_make_bundle(CONTENT_PROBS))
+
+        assert pipeline.fsm.muted
+        # The swapped-in model can still drive the unmute.
+        actions = [pipeline.process_frame(_make_jpeg_bytes()).fsm_action
+                   for _ in range(pipeline.fsm.unmute_delay)]
+        assert actions[-1] == "unmute"
+
+    def test_override_survives_swap(self):
+        pipeline = _make_fake_pipeline(*AD_PROBS, mute_delay=1)
+        pipeline.process_frame(_make_jpeg_bytes())
+        pipeline.process_frame(_make_jpeg_bytes(), user_unmuted=True)
+        assert pipeline.fsm.override
+
+        pipeline.swap_classifier(_make_bundle(AD_PROBS))
+
+        assert pipeline.fsm.override
+        assert pipeline.process_frame(_make_jpeg_bytes()).fsm_action is None
+
+    def test_temp_frames_survive_swap(self):
+        pipeline = _make_fake_pipeline()
+        result = pipeline.process_frame(_make_jpeg_bytes())
+        temp_dir = pipeline._temp_dir
+
+        pipeline.swap_classifier(_make_bundle(CONTENT_PROBS))
+
+        assert pipeline._temp_dir == temp_dir
+        assert os.path.isfile(result.path)
+
+    def test_different_extractor_rejected(self):
+        pipeline = _make_fake_pipeline(*CONTENT_PROBS)
+        bundle = _make_bundle(AD_PROBS, extractor="resnet50")
+        assert not pipeline.can_swap(bundle)
+        with pytest.raises(ValueError, match="extractor"):
+            pipeline.swap_classifier(bundle)
+        # Rejected swap leaves the old classifier in place.
+        assert pipeline.process_frame(_make_jpeg_bytes()).pred_label == "content"
 
 
 class TestBuildExtractor:
