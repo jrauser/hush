@@ -103,3 +103,109 @@ def _normalize_rows(x: np.ndarray) -> np.ndarray:
 
 def _spread(segment: np.ndarray) -> float:
     return float(((segment - segment.mean(axis=0)) ** 2).sum())
+
+
+# ── Missed-ad range ───────────────────────────────────────────────────────────
+
+# How far back to look for the start of an ad the classifier missed.
+MISSED_AD_MAX_LOOKBACK_S = 60
+# Start used when there's no clear change point: assume a quick reaction.
+MISSED_AD_FALLBACK_S = 10
+
+GUESS_CHANGE_POINT = "change-point"
+GUESS_FALLBACK = "fallback"
+
+EDGE_START = "start"
+EDGE_END = "end"
+
+
+def frames_for_seconds(seconds: float, interval_s: float) -> int:
+    """How many captured frames span `seconds` at the given capture interval."""
+    return max(1, round(seconds / interval_s))
+
+
+def initial_ad_start(history: Sequence[FrameResult], interval_s: float) -> tuple[int, str]:
+    """Index in history where a missed ad that is playing now probably began.
+
+    Returns (index, how): how is GUESS_CHANGE_POINT when the features showed a
+    clear boundary, else GUESS_FALLBACK (a fixed lookback).
+    """
+    frames = list(history)
+    n_frames = len(frames)
+    window = min(n_frames, frames_for_seconds(MISSED_AD_MAX_LOOKBACK_S, interval_s))
+    first = n_frames - window
+    recent = frames[first:]
+    if all(r.features is not None for r in recent):
+        split = guess_ad_start(np.stack([r.features for r in recent]))
+        if split is not None:
+            return first + split, GUESS_CHANGE_POINT
+    fallback = frames_for_seconds(MISSED_AD_FALLBACK_S, interval_s)
+    return max(0, n_frames - fallback), GUESS_FALLBACK
+
+
+class MissedAdRange:
+    """A span of frames being bracketed as an ad the classifier missed.
+
+    Edges are frame ids, so they stay put as new frames arrive. While the
+    range is open (the ad is still playing) its end follows the newest frame.
+    """
+
+    def __init__(self, history: Sequence[FrameResult], interval_s: float):
+        if not history:
+            raise ValueError("no frames to bracket")
+        start, self.guess_method = initial_ad_start(history, interval_s)
+        self.start_id = list(history)[start].frame_id
+        self.guessed_start_id = self.start_id
+        self.end_id: Optional[str] = None  # None while open
+
+    @property
+    def is_open(self) -> bool:
+        return self.end_id is None
+
+    def close(self, history: Sequence[FrameResult]):
+        """Fix the end at the newest frame (the ad is over)."""
+        if self.is_open and history:
+            self.end_id = history[-1].frame_id
+
+    def bounds(self, history: Sequence[FrameResult]) -> tuple[int, int]:
+        """(start, end) indices into history, inclusive and clamped.
+
+        An edge whose frame has aged out of history clamps to the oldest frame.
+        """
+        ids = [r.frame_id for r in history]
+        start = ids.index(self.start_id) if self.start_id in ids else 0
+        end = len(ids) - 1 if self.is_open else _index_or(ids, self.end_id, 0)
+        return start, max(start, end)
+
+    def frames(self, history: Sequence[FrameResult]) -> list[FrameResult]:
+        start, end = self.bounds(history)
+        return list(history)[start:end + 1]
+
+    def nudge(self, history: Sequence[FrameResult], edge: str, delta: int):
+        """Move one edge by `delta` frames, keeping start <= end within history.
+
+        The end can only move once the range is closed; while the ad is still
+        playing it tracks the newest frame.
+        """
+        frames = list(history)
+        start, end = self.bounds(frames)
+        if edge == EDGE_START:
+            start = min(max(0, start + delta), end)
+            self.start_id = frames[start].frame_id
+        elif edge == EDGE_END:
+            if self.is_open:
+                return
+            self.end_id = frames[min(max(start, end + delta), len(frames) - 1)].frame_id
+        else:
+            raise ValueError(f"unknown edge: {edge!r}")
+
+    def start_moved_by(self, history: Sequence[FrameResult]) -> Optional[int]:
+        """Frames between the guessed start and the final one (negative = earlier)."""
+        ids = [r.frame_id for r in history]
+        if self.guessed_start_id not in ids or self.start_id not in ids:
+            return None
+        return ids.index(self.start_id) - ids.index(self.guessed_start_id)
+
+
+def _index_or(ids: list[str], frame_id: Optional[str], default: int) -> int:
+    return ids.index(frame_id) if frame_id in ids else default

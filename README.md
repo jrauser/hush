@@ -108,6 +108,14 @@ must be on the same Wi-Fi network.
 - **Wrong mute**: when Hush muted something it shouldn't have, tap it. Hush
   unmutes if it's still muted and labels the frames behind that mute as
   `content`.
+- **Missed ad**: when an ad plays and Hush didn't mute, tap it. Hush mutes
+  and opens a range starting where it thinks the ad began. Tap **Ad over**
+  when it ends, nudge either edge a frame at a time with ◀ ▶, then
+  **Mark as ad**.
+- **Retrain** trains a new model with your corrections and switches to it as
+  soon as it's done, without interrupting monitoring. The page shows the new
+  model's AUC next to the old one. If it's worse, go back to the old model
+  with **Models** on the laptop.
 - **Undo** reverses the last thing you did from the phone.
 - Tap any recent frame to see it full screen and relabel it. It stays put while
   new frames keep arriving behind it.
@@ -195,6 +203,7 @@ hush/
 │   ├── frame_pipeline.py     Frame classification pipeline
 │   ├── train.py              Feature extraction + classifier training
 │   ├── train_dialog.py       In-app training UI
+│   ├── train_worker.py       Background training thread
 │   ├── model_browser.py      Model browser UI
 │   ├── mute_fsm.py           Mute state machine
 │   ├── label_store.py        SQLite persistence layer
@@ -214,6 +223,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-255 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+299 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, and database operations.

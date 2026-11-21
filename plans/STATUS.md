@@ -4,7 +4,7 @@
 
 Shipped through feature 06. The working system is the v2 Chrome extension + PyQt6 desktop app, with in-app training, a model browser, score sort for finding labeling errors, and a double-clickable `Hush.app` launcher on macOS. See `README.md` for how to use it.
 
-Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model with the same feature extractor now swaps only the classifier, so the mute state, history and temp frames survive a mid-game model change. Phase 1 is merged to `main`. Phases 2–3 are done on the `phone-remote` branch: the correction logic, plus an opt-in phone page with Wrong mute, Undo, tap-to-relabel and Pause. Phase 4 (missed ad and retrain) hasn't started.
+Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model with the same feature extractor now swaps only the classifier, so the mute state, history and temp frames survive a mid-game model change. Phase 1 is merged to `main`. Phases 2–4 are done on the `phone-remote` branch: an opt-in phone page with Wrong mute, Missed ad (bracket, nudge, mark), Retrain with a hot-swap, Undo, tap-to-view-and-relabel and Pause. Merging to `main` waits on the verification item below.
 
 ## Feature index
 
@@ -17,6 +17,7 @@ Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model 
 | 05 | Fish for labeling errors: score sort (v2.2) | — | `05label_errors_plan.md` | `05label_errors_notes.md` |
 | 06 | `Hush.app` macOS launcher | — | — | `06macos_app_notes.md` |
 | 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | `07phone_remote_notes.md` |
+| 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` (draft) | — | — |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 
@@ -31,7 +32,7 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - `src/hush/corrections.py`: pure logic for correcting the monitor. Finds the frames behind the last mute, and guesses where a missed ad started.
 - `src/hush/remote_server.py`, `remote_page.html`: the phone remote, a separate opt-in FastAPI server on the LAN. Turn it on with Settings → Phone remote (off by default; default port 5150; takes effect immediately) or `--remote-port`.
 - `src/hush/mute_fsm.py`: the mute state machine (pure logic).
-- `src/hush/train.py`, `train_dialog.py`, `model_browser.py`: training and model management.
+- `src/hush/train.py`, `train_worker.py`, `train_dialog.py`, `model_browser.py`: training and model management. `TrainWorker` runs training off the GUI thread for both the Train dialog and the phone's Retrain.
 - `src/hush/label_store.py`: SQLite layer over `hush.db` (frames, labels, cached features, training runs, settings).
 - `screenshots/`: labeled frames. `models/`: trained bundles. Both are gitignored.
 - `macos/`: `Hush.app` launcher source and build script.
@@ -48,8 +49,18 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 ## Open items
 
 - **Choosing a model in Settings doesn't load it until restart (suspected, not checked in the app).** `SettingsDialog._on_accept` saves the settings before emitting `settings_changed`. So `HushApp._apply_settings` compares the new model with the value that was just saved, always finds them equal, and never loads the model. The Models button is unaffected.
-- **Finish verifying Phase 3 before merging `phone-remote`.** Already confirmed in the real app: the phone page and the tap-to-view frame viewer, and the Settings checkbox with its port field. Still to check:
-  - When Hush mutes wrongly, tap **Wrong mute**. The tab should unmute, and the frames should show as content on both the phone and the desktop. Then Undo should revert them. This is waiting on a real incorrect mute.
-  - Pause/Resume from the phone, and turning the remote off in Settings.
-  - Desktop live relabeling still works: select frames and press A/C/N/X.
+- **Finish verifying the phone remote before merging `phone-remote`.** Already confirmed in the real app:
+  - the phone page and the tap-to-view frame viewer;
+  - the Settings checkbox with its port field;
+  - **Wrong mute** during a real false mute;
+  - the **Missed ad** flow (mute, bracket, Mark);
+  - **Retrain** from the phone;
+  - Pause/Resume from the phone;
+  - desktop live relabeling with A/C/N/X.
+
+  Still to check:
+  - Undo after a real Wrong mute or Mark.
+  - Turning the remote off in Settings: the page should stop responding.
+  - The Train dialog on the desktop still works (its worker moved to `train_worker.py`).
+  - How good the Missed ad start guess is. This isn't a merge blocker; it's for tuning later. See the log line `Missed ad marked: … moved N frames`.
 - **SQLite connections are never closed explicitly.** `LabelStore` has no `close()`. `train.py`, `model_browser.py`, `train_dialog.py` and `settings_dialog.py` each open their own connection and rely on garbage collection to close it. That causes an intermittent `ResourceWarning` in the test suite.

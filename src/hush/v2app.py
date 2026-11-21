@@ -40,17 +40,20 @@ from PyQt6.QtWidgets import (
 )
 
 from hush.app_icon import app_icon
-from hush.corrections import last_mute_episode
+from hush.corrections import MissedAdRange, last_mute_episode
 from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult, load_model
 from hush.label_store import LabelStore
 from hush.selection import SelectionManager
 from hush.remote_server import (
-    CMD_PAUSE, CMD_RELABEL, CMD_UNDO, CMD_WRONG_MUTE,
-    RemoteServer, RemoteSnapshot, remote_port_to_use, remote_url,
+    CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
+    CMD_MISSED_AD_START, CMD_PAUSE, CMD_RELABEL, CMD_RETRAIN, CMD_UNDO, CMD_WRONG_MUTE,
+    TRAINING_DONE, TRAINING_FAILED, TRAINING_RUNNING,
+    RemoteServer, RemoteSnapshot, RemoteTraining, remote_port_to_use, remote_url,
 )
 from hush.server import HushServer, FrameData
 from hush.model_browser import ModelBrowser
 from hush.train import score_labeled_frames
+from hush.train_worker import TrainWorker
 from hush.settings_dialog import (
     KEY_ACTIVE_MODEL, KEY_BULK_INTERVAL, KEY_LIVE_INTERVAL,
     KEY_MUTE_DELAY, KEY_REMOTE_ENABLED, KEY_REMOTE_PORT, KEY_SCREENSHOT_DIR,
@@ -79,6 +82,8 @@ GRID_MARGIN = 8
 HISTORY_SIZE = 150        # frames kept (5 min at 2 s); the phone shows all of them
 LIVE_DISPLAY_SIZE = 40    # newest frames shown in the desktop grid
 REMOTE_STATUS_NOT_MONITORING = "NOT MONITORING"
+RETRAIN_NOTES = "Retrained from the phone remote"
+TRAIN_STAGE_TEXT = {"extracting": "extracting features", "training": "cross-validating"}
 SLIDE_DURATION_MS = 300
 DEFAULT_MONITOR_INTERVAL = 2.0
 DEFAULT_BULK_INTERVAL = 7
@@ -116,6 +121,10 @@ class SignalBridge(QObject):
     override_received = pyqtSignal(bool)      # muted
     connection_changed = pyqtSignal(bool)     # connected
     remote_command = pyqtSignal(str, dict)    # phone remote: command name, args
+
+
+def _signed(n: Optional[int]) -> str:
+    return "?" if n is None else f"{n:+d}"
 
 
 def _mute_frame_id(episode: list[FrameResult]) -> str:
@@ -343,6 +352,10 @@ class HushApp(QMainWindow):
         self._remote: Optional[RemoteServer] = None
         self._last_correction: Optional[CorrectionRecord] = None  # undo target
         self._corrected_mute_id: Optional[str] = None  # last episode Wrong mute fixed
+        self._missed_ad: Optional[MissedAdRange] = None
+        self._missed_ad_muted = False  # did the open missed-ad range mute the tab?
+        self._train_worker: Optional[TrainWorker] = None
+        self._training = RemoteTraining()
 
         # ── Bulk mode state ──────────────────────────────────────────────
         self._bulk_all_rows: list[dict] = []
@@ -730,7 +743,7 @@ class HushApp(QMainWindow):
     def _teardown_live(self):
         """Clean up live monitor state (FSM, history, temp files)."""
         if self._pipeline:
-            if self._pipeline.fsm.muted:
+            if self._pipeline.fsm.muted or self._missed_ad_muted:
                 # The FSM is being discarded; don't leave the tab muted with
                 # nothing tracking it.
                 logger.info("Unmuting before discarding muted monitor state")
@@ -744,6 +757,8 @@ class HushApp(QMainWindow):
         self._pending_user_muted = False
         self._last_correction = None
         self._corrected_mute_id = None
+        self._missed_ad = None
+        self._missed_ad_muted = False
 
     # ── Model loading ─────────────────────────────────────────────────────────
 
@@ -758,6 +773,7 @@ class HushApp(QMainWindow):
             self._install_model(bundle, model_path)
             self._model_name = os.path.basename(model_path)
             self._model_path = model_path
+            self._training = RemoteTraining(text=self._describe_model())
             self._score_cache = {}
             self._sort_combo.setEnabled(True)
             self._sort_combo.setToolTip("")
@@ -1593,6 +1609,9 @@ class HushApp(QMainWindow):
             history=self._history,
             last_correction=self._last_correction,
             can_fix_mute=self._uncorrected_mute_episode() is not None,
+            missed_ad=self._missed_ad,
+            interval_s=self.args.interval,
+            training=self._training,
         ))
 
     def _on_remote_command(self, name: str, args: dict):
@@ -1601,6 +1620,12 @@ class HushApp(QMainWindow):
             CMD_UNDO: self._remote_undo,
             CMD_PAUSE: self._remote_pause,
             CMD_RELABEL: self._remote_relabel,
+            CMD_MISSED_AD_START: self._remote_missed_ad_start,
+            CMD_MISSED_AD_END: self._remote_missed_ad_end,
+            CMD_MISSED_AD_NUDGE: self._remote_missed_ad_nudge,
+            CMD_MISSED_AD_MARK: self._remote_missed_ad_mark,
+            CMD_MISSED_AD_CANCEL: self._remote_missed_ad_cancel,
+            CMD_RETRAIN: self._remote_retrain,
         }
         handler = handlers.get(name)
         if handler is None:
@@ -1655,6 +1680,129 @@ class HushApp(QMainWindow):
             logger.info("Relabel: frame %s is no longer in history", frame_id)
             return
         self._last_correction = self._pipeline.relabel_frames([result], label)
+
+    # ── Missed ad ─────────────────────────────────────────────────────────────
+
+    def _remote_missed_ad_start(self):
+        if self._missed_ad is not None or not self._history:
+            return
+        self._missed_ad = MissedAdRange(self._history, self.args.interval)
+        self._missed_ad_muted = not self._pipeline.fsm.muted
+        if self._missed_ad_muted:
+            # Same path as a manual mute in the browser: the FSM holds the
+            # mute until it's manually unmuted.
+            self._server.mute()
+            self._pending_user_muted = True
+        start, end = self._missed_ad.bounds(self._history)
+        logger.info("Missed ad: range opened, start guessed by %s, %d frames back",
+                    self._missed_ad.guess_method, end - start)
+
+    def _remote_missed_ad_end(self):
+        if self._missed_ad is None or not self._missed_ad.is_open:
+            return
+        self._missed_ad.close(self._history)
+        self._unmute_after_missed_ad()
+
+    def _remote_missed_ad_nudge(self, edge: str, delta: int):
+        if self._missed_ad is not None:
+            self._missed_ad.nudge(self._history, edge, delta)
+
+    def _remote_missed_ad_mark(self):
+        if self._missed_ad is None:
+            return
+        rng = self._missed_ad
+        if rng.is_open:
+            self._remote_missed_ad_end()
+        frames = rng.frames(self._history)
+        self._last_correction = self._pipeline.relabel_frames(frames, "ad")
+        logger.info(
+            "Missed ad marked: %d frames; start guess=%s, moved %s frames",
+            len(frames), rng.guess_method, _signed(rng.start_moved_by(self._history)),
+        )
+        self._missed_ad = None
+
+    def _remote_missed_ad_cancel(self):
+        if self._missed_ad is None:
+            return
+        if self._missed_ad.is_open:
+            self._unmute_after_missed_ad()
+        self._missed_ad = None
+        logger.info("Missed ad: range cancelled")
+
+    def _unmute_after_missed_ad(self):
+        """Undo the mute that Missed ad applied, through the manual-unmute path."""
+        if not self._missed_ad_muted:
+            return
+        self._missed_ad_muted = False
+        self._server.unmute()
+        if self._pending_user_muted:
+            # No frame arrived since the mute, so the FSM never saw it.
+            self._pending_user_muted = False
+        else:
+            self._pending_user_unmuted = True
+
+    # ── Retrain ───────────────────────────────────────────────────────────────
+
+    def _remote_retrain(self):
+        if self._train_worker is not None:
+            logger.info("Retrain: already training")
+            return
+        worker = TrainWorker(
+            self.args.db,
+            extractor_name=self._pipeline.extractor_name,
+            notes=RETRAIN_NOTES,
+        )
+        worker.progress.connect(self._on_retrain_progress)
+        worker.succeeded.connect(self._on_retrain_finished)
+        worker.failed.connect(self._on_retrain_failed)
+        self._train_worker = worker
+        self._training = RemoteTraining(state=TRAINING_RUNNING, text="Training: starting")
+        logger.info("Retrain: started from the phone remote")
+        worker.start()
+
+    def _on_retrain_progress(self, stage: str, current: int, total: int):
+        percent = round(100 * current / total) if total else 0
+        self._training = RemoteTraining(
+            state=TRAINING_RUNNING,
+            text=f"Training: {TRAIN_STAGE_TEXT.get(stage, stage)} {percent}%",
+        )
+        self._publish_remote()
+
+    def _on_retrain_finished(self, result):
+        self._train_worker = None
+        previous_auc = self._auc_of_model(self._model_path)
+        self._load_model(result.model_path)
+        self._store.set_setting(KEY_ACTIVE_MODEL, result.model_path)
+        was = f" (was {previous_auc:.3f})" if previous_auc is not None else ""
+        self._training = RemoteTraining(
+            state=TRAINING_DONE,
+            text=f"New model active: AUC {result.cv_auc_mean:.3f}{was}",
+        )
+        logger.info("Retrain: %s", self._training.text)
+        self._update_status()
+
+    def _on_retrain_failed(self, message: str):
+        self._train_worker = None
+        self._training = RemoteTraining(state=TRAINING_FAILED,
+                                        text=f"Training failed: {message}")
+        logger.error("Retrain: %s", message)
+        self._update_status()
+
+    def _describe_model(self) -> str:
+        """Active model for the phone, e.g. 'classifier_20261121_1830 · AUC 0.950'."""
+        name = os.path.splitext(os.path.basename(self._model_path))[0]
+        auc = self._auc_of_model(self._model_path)
+        return f"{name} \u00b7 AUC {auc:.3f}" if auc is not None else name
+
+    def _auc_of_model(self, model_path: str) -> Optional[float]:
+        """Cross-validated AUC recorded when this model was trained, if known."""
+        if not model_path:
+            return None
+        target = os.path.abspath(model_path)
+        for run in self._store.get_training_runs():
+            if os.path.abspath(run["model_path"]) == target:
+                return run["cv_auc_mean"]
+        return None
 
     def _live_status_key(self) -> str:
         """The live monitor's state, shared by the desktop header and the phone."""

@@ -28,6 +28,7 @@ def _fake_app(pipeline=None, history=()):
         _store=MagicMock(),
         _pending_user_unmuted=True,
         _pending_user_muted=True,
+        _missed_ad_muted=False,
         args=SimpleNamespace(screenshot_dir="shots", mute_delay=2, unmute_delay=3),
     )
     app._teardown_live = lambda: HushApp._teardown_live(app)
@@ -91,3 +92,10 @@ class TestTeardownLive:
         assert len(app._history) == 0
         assert not app._pending_user_unmuted
         assert not app._pending_user_muted
+
+
+def test_teardown_unmutes_a_missed_ad_mute_the_fsm_hasnt_seen():
+    app = _fake_app(_fake_pipeline(muted=False))
+    app._missed_ad_muted = True
+    HushApp._teardown_live(app)
+    app._server.unmute.assert_called_once()

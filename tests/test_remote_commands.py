@@ -6,12 +6,18 @@ fake (real FSM and storage, fake classifier).
 """
 
 from collections import deque
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 
-from hush.remote_server import CMD_RELABEL, CMD_UNDO, CMD_WRONG_MUTE
+from hush.corrections import EDGE_START
+from hush.remote_server import (
+    CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
+    CMD_MISSED_AD_START, CMD_RELABEL, CMD_RETRAIN, CMD_UNDO, CMD_WRONG_MUTE,
+    TRAINING_DONE, TRAINING_FAILED, TRAINING_RUNNING, RemoteTraining,
+)
 from hush.v2app import MODE_BULK, MODE_LIVE, HushApp
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes
 
@@ -26,6 +32,18 @@ class FakeApp:
     _remote_wrong_mute = HushApp._remote_wrong_mute
     _remote_undo = HushApp._remote_undo
     _remote_relabel = HushApp._remote_relabel
+    _remote_missed_ad_start = HushApp._remote_missed_ad_start
+    _remote_missed_ad_end = HushApp._remote_missed_ad_end
+    _remote_missed_ad_nudge = HushApp._remote_missed_ad_nudge
+    _remote_missed_ad_mark = HushApp._remote_missed_ad_mark
+    _remote_missed_ad_cancel = HushApp._remote_missed_ad_cancel
+    _unmute_after_missed_ad = HushApp._unmute_after_missed_ad
+    _remote_retrain = HushApp._remote_retrain
+    _on_retrain_progress = HushApp._on_retrain_progress
+    _on_retrain_finished = HushApp._on_retrain_finished
+    _on_retrain_failed = HushApp._on_retrain_failed
+    _auc_of_model = HushApp._auc_of_model
+    _describe_model = HushApp._describe_model
 
     def __init__(self, pipeline):
         self._pipeline = pipeline
@@ -33,8 +51,21 @@ class FakeApp:
         self._server = MagicMock()
         self._mode = MODE_LIVE
         self._pending_user_unmuted = False
+        self._pending_user_muted = False
         self._last_correction = None
         self._corrected_mute_id = None
+        self._missed_ad = None
+        self._missed_ad_muted = False
+        self._train_worker = None
+        self._training = RemoteTraining()
+        self._model_path = "models/old.joblib"
+        self._store = MagicMock()
+        self._store.get_training_runs.return_value = [
+            {"model_path": "models/old.joblib", "cv_auc_mean": 0.95},
+        ]
+        self.args = SimpleNamespace(interval=2.0, db="hush.db")
+        self._load_model = MagicMock()
+        self._publish_remote = MagicMock()
         self._render_grid = MagicMock()
         self._update_status = MagicMock()
         self._remote_pause = MagicMock()
@@ -148,3 +179,132 @@ class TestDispatch:
     def test_unknown_command_ignored(self, app):
         app._on_remote_command("explode", {})
         app._render_grid.assert_not_called()
+
+
+class TestMissedAd:
+    def test_start_mutes_through_manual_mute_path(self, app):
+        app.feed(*[CONTENT] * 10)
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        app._server.mute.assert_called_once()
+        assert app._pending_user_muted
+        assert app._missed_ad.is_open
+
+    def test_second_start_ignored(self, app):
+        app.feed(*[CONTENT] * 10)
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        first = app._missed_ad
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        assert app._missed_ad is first
+        assert app._server.mute.call_count == 1
+
+    def test_end_before_any_frame_cancels_pending_mute(self, app):
+        app.feed(*[CONTENT] * 10)
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        app._on_remote_command(CMD_MISSED_AD_END, {})
+        app._server.unmute.assert_called_once()
+        assert not app._pending_user_muted
+        assert not app._pending_user_unmuted
+
+    def test_end_after_fsm_saw_mute_unmutes_manually(self, app):
+        app.feed(*[CONTENT] * 10)
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        app._pending_user_muted = False  # consumed by the next frame
+        app._on_remote_command(CMD_MISSED_AD_END, {})
+        assert app._pending_user_unmuted
+        assert not app._missed_ad.is_open
+
+    def test_mark_labels_range_as_ad(self, app):
+        frames = app.feed(*[CONTENT] * 10)
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        app._on_remote_command(CMD_MISSED_AD_NUDGE, {"edge": EDGE_START, "delta": -1})
+        app._on_remote_command(CMD_MISSED_AD_MARK, {})
+
+        # Uniform fake features: fallback start 5 frames back, nudged one earlier.
+        assert [f.user_label for f in frames] == [None] * 4 + ["ad"] * 6
+        assert app._missed_ad is None
+        assert app._last_correction.label == "ad"
+        app._server.unmute.assert_called_once()  # marking an open range ends it
+
+    def test_mark_is_undoable(self, app):
+        frames = app.feed(*[CONTENT] * 10)
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        app._on_remote_command(CMD_MISSED_AD_MARK, {})
+        app._on_remote_command(CMD_UNDO, {})
+        assert not any(f.relabeled for f in frames)
+
+    def test_cancel_unmutes_and_labels_nothing(self, app):
+        frames = app.feed(*[CONTENT] * 10)
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        app._on_remote_command(CMD_MISSED_AD_CANCEL, {})
+        app._server.unmute.assert_called_once()
+        assert app._missed_ad is None
+        assert not any(f.relabeled for f in frames)
+
+    def test_start_while_already_muted_doesnt_touch_audio(self, app):
+        app.feed(AD, AD)  # Hush muted on its own
+        app._on_remote_command(CMD_MISSED_AD_START, {})
+        app._on_remote_command(CMD_MISSED_AD_CANCEL, {})
+        app._server.mute.assert_not_called()
+        app._server.unmute.assert_not_called()
+
+
+@pytest.fixture
+def worker_cls():
+    with patch("hush.v2app.TrainWorker") as cls:
+        yield cls
+
+
+class TestRetrain:
+    def test_starts_worker_with_pipeline_extractor(self, app, worker_cls):
+        app.feed(CONTENT)
+        app._on_remote_command(CMD_RETRAIN, {})
+        worker_cls.assert_called_once()
+        assert worker_cls.call_args.kwargs["extractor_name"] == "clip"
+        worker_cls.return_value.start.assert_called_once()
+        assert app._training.state == TRAINING_RUNNING
+
+    def test_second_request_while_running_ignored(self, app, worker_cls):
+        app.feed(CONTENT)
+        app._on_remote_command(CMD_RETRAIN, {})
+        app._on_remote_command(CMD_RETRAIN, {})
+        assert worker_cls.call_count == 1
+
+    def test_progress_text(self, app):
+        app._on_retrain_progress("extracting", 2, 5)
+        assert app._training.text == "Training: extracting features 40%"
+
+    def test_success_swaps_model_and_reports_auc(self, app, worker_cls):
+        app.feed(CONTENT)
+        app._on_remote_command(CMD_RETRAIN, {})
+        result = SimpleNamespace(model_path="models/new.joblib", cv_auc_mean=0.97)
+
+        app._on_retrain_finished(result)
+
+        app._load_model.assert_called_once_with("models/new.joblib")
+        app._store.set_setting.assert_called_once_with("active_model_path", "models/new.joblib")
+        assert app._training.state == TRAINING_DONE
+        assert app._training.text == "New model active: AUC 0.970 (was 0.950)"
+        assert app._train_worker is None
+
+    def test_failure_keeps_current_model(self, app, worker_cls):
+        app.feed(CONTENT)
+        app._on_remote_command(CMD_RETRAIN, {})
+        app._on_retrain_failed("not enough frames")
+        app._load_model.assert_not_called()
+        assert app._training.state == TRAINING_FAILED
+        assert "not enough frames" in app._training.text
+        assert app._train_worker is None
+
+    def test_unknown_previous_auc(self, app):
+        app._store.get_training_runs.return_value = []
+        app._on_retrain_finished(SimpleNamespace(model_path="m.joblib", cv_auc_mean=0.9))
+        assert app._training.text == "New model active: AUC 0.900"
+
+
+class TestDescribeModel:
+    def test_name_and_auc(self, app):
+        assert app._describe_model() == "old \u00b7 AUC 0.950"
+
+    def test_name_only_when_auc_unknown(self, app):
+        app._store.get_training_runs.return_value = []
+        assert app._describe_model() == "old"

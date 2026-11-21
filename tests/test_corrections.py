@@ -1,16 +1,26 @@
 """Tests for corrections.py: finding mute episodes and guessing ad starts."""
 
-import numpy as np
+from collections import deque
+from itertools import count
 
-from hush.corrections import guess_ad_start, last_mute_episode
+import numpy as np
+import pytest
+
+from hush.corrections import (
+    EDGE_END, EDGE_START, GUESS_CHANGE_POINT, GUESS_FALLBACK,
+    MissedAdRange, frames_for_seconds, guess_ad_start, initial_ad_start,
+    last_mute_episode,
+)
 from hush.frame_pipeline import FrameResult
 
 # ── last_mute_episode ─────────────────────────────────────────────────────────
 
+_frame_numbers = count()  # unique frame ids across the module
+
 
 def _frame(pred_label, action=None, muted=False):
     return FrameResult(
-        path=f"/tmp/{id(object())}.jpg",
+        path=f"/tmp/frame_{next(_frame_numbers):05d}.jpg",
         captured_at="",
         pred_label=pred_label,
         prob_ad=0.0,
@@ -141,3 +151,123 @@ class TestGuessAdStart:
     def test_all_identical_frames(self):
         features = np.ones((10, FEATURE_DIM))
         assert guess_ad_start(features) is None
+
+
+# ── MissedAdRange ─────────────────────────────────────────────────────────────
+
+INTERVAL_S = 2.0
+FALLBACK_FRAMES = 5  # MISSED_AD_FALLBACK_S / INTERVAL_S
+
+
+def _frames_with_features(features):
+    """Frames carrying the given feature vectors, each with a unique id."""
+    frames = []
+    for vec in features:
+        frame = _frame(C)
+        frame.features = vec
+        frames.append(frame)
+    return frames
+
+
+def _uniform_history(n_frames, seed=0):
+    rng = np.random.default_rng(seed)
+    return _frames_with_features(_cluster(0, n_frames, rng))
+
+
+def test_frames_for_seconds():
+    assert frames_for_seconds(10, 2.0) == 5
+    assert frames_for_seconds(1, 2.0) == 1  # never zero
+
+
+class TestInitialAdStart:
+    def test_uses_change_point_when_clear(self):
+        history = _frames_with_features(
+            _game_then_ad(n_game=12, n_ad=6, rng=np.random.default_rng(0)))
+        assert initial_ad_start(history, INTERVAL_S) == (12, GUESS_CHANGE_POINT)
+
+    def test_falls_back_to_fixed_lookback(self):
+        history = _uniform_history(20)
+        assert initial_ad_start(history, INTERVAL_S) == (20 - FALLBACK_FRAMES, GUESS_FALLBACK)
+
+    def test_fallback_clamps_to_oldest(self):
+        history = _uniform_history(3)
+        assert initial_ad_start(history, INTERVAL_S) == (0, GUESS_FALLBACK)
+
+    def test_looks_back_only_max_lookback(self):
+        # A game/ad boundary older than 60 s (30 frames) is out of reach.
+        features = _game_then_ad(n_game=5, n_ad=40, rng=np.random.default_rng(1))
+        start, _ = initial_ad_start(_frames_with_features(features), INTERVAL_S)
+        assert start >= 45 - 30
+
+    def test_accepts_deque(self):
+        history = deque(_uniform_history(10))
+        assert initial_ad_start(history, INTERVAL_S)[1] == GUESS_FALLBACK
+
+
+class TestMissedAdRange:
+    def test_open_range_follows_newest_frame(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        assert rng.is_open
+        history += _uniform_history(2, seed=9)
+        assert rng.frames(history)[-1] is history[-1]
+        assert rng.frames(history)[0] is history[15]
+
+    def test_close_fixes_end(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        rng.close(history)
+        newest = history[-1]
+        history += _uniform_history(2, seed=9)
+        assert rng.frames(history)[-1] is newest
+
+    def test_nudge_start_and_clamp(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        rng.nudge(history, EDGE_START, -1)
+        assert rng.bounds(history)[0] == 14
+        for _ in range(30):
+            rng.nudge(history, EDGE_START, -1)
+        assert rng.bounds(history)[0] == 0
+        for _ in range(30):
+            rng.nudge(history, EDGE_START, 1)
+        assert rng.bounds(history) == (19, 19)
+
+    def test_end_locked_while_open(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        rng.nudge(history, EDGE_END, -1)
+        assert rng.is_open
+
+    def test_nudge_end_after_close(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        rng.close(history)
+        rng.nudge(history, EDGE_END, -1)
+        assert rng.bounds(history) == (15, 18)
+        for _ in range(10):
+            rng.nudge(history, EDGE_END, -1)
+        assert rng.bounds(history) == (15, 15)  # never before the start
+
+    def test_unknown_edge_rejected(self):
+        history = _uniform_history(5)
+        with pytest.raises(ValueError):
+            MissedAdRange(history, INTERVAL_S).nudge(history, "middle", 1)
+
+    def test_evicted_start_clamps_to_oldest(self):
+        history = deque(_uniform_history(20), maxlen=20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        history.extend(_uniform_history(18, seed=3))  # pushes the start out
+        assert rng.bounds(history)[0] == 0
+
+    def test_start_moved_by(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        assert rng.start_moved_by(history) == 0
+        rng.nudge(history, EDGE_START, -1)
+        rng.nudge(history, EDGE_START, -1)
+        assert rng.start_moved_by(history) == -2
+
+    def test_empty_history_rejected(self):
+        with pytest.raises(ValueError):
+            MissedAdRange([], INTERVAL_S)

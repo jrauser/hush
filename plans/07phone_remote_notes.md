@@ -77,3 +77,40 @@
   - `tests/test_remote_settings.py` is new, covering sync on/off, port change, CLI precedence, status text and `setting_is_true`.
   - `tests/test_settings_dialog.py` is new. It's the first dialog test, and it uses Qt's offscreen platform to check that the checkbox enables and disables the port field.
   - The suite went from 233 to 255 tests.
+
+## Phase 4: missed ad and retrain (2026-11-21)
+
+- **`MissedAdRange`** in `corrections.py` holds the range's edges as frame ids, so they stay put as frames arrive.
+  - While the range is open, the end follows the newest frame, and the end can't be nudged. It's fixed by Ad over, or by Mark on an open range.
+  - An edge that ages out of history clamps to the oldest frame.
+  - `initial_ad_start` runs `guess_ad_start` over the last `MISSED_AD_MAX_LOOKBACK_S` (60 s), else falls back to `MISSED_AD_FALLBACK_S` (10 s).
+  - Frames with no features (bulk-mode results) also fall back. That doesn't happen in Live mode.
+- **Muting uses the manual-mute path** (`server.mute()` plus `_pending_user_muted`), so the FSM holds the mute until a manual unmute.
+  - Ad over and Cancel undo it. If no frame arrived since the mute, the FSM never saw it, so the pending mute is simply cleared. Otherwise a manual unmute is recorded, and the FSM's existing override takes it from there.
+  - `_missed_ad_muted` remembers whether this flow did the muting. If Hush had already muted on its own, Missed ad leaves the audio alone.
+- **Teardown edge case.** `_teardown_live` now also unmutes when a missed-ad mute is pending but the FSM hasn't seen it yet, for example when switching modes right after tapping Missed ad. Without that, the tab would stay muted with nothing tracking it.
+- **How good is the start guess?** Each Mark logs `Missed ad marked: N frames; start guess=change-point|fallback, moved ±K frames`. Those lines are the data for tuning `CHANGE_POINT_MAX_RATIO`.
+- **`TrainWorker`** moved out of `train_dialog.py` into `train_worker.py`, so the app can use it without the dialog.
+  - Its success signal is now `succeeded`. Naming it `finished` shadowed `QThread.finished`, which Qt emits whenever the thread exits.
+  - `extractor_name` is now required. The old default was `resnet50`, which no longer matched the app's default (`clip`).
+- **Retrain** trains with the running pipeline's extractor, so the result always hot-swaps (Phase 1).
+  - The new model always becomes active, as decided in the sketch, and `active_model_path` is saved.
+  - The page shows the new AUC next to the old model's AUC, looked up by path in `training_runs`.
+  - Only one retrain runs at a time. The desktop Train dialog doesn't coordinate with it, as the plan's risks section anticipated.
+- **Page.**
+  - Wrong mute and Missed ad sit side by side.
+  - While a range is open, they're replaced by the bracketing panel: start and end frames shown large, ◀ Earlier / Later ▶ under each, and Ad over / Mark as ad / Cancel.
+  - A Model panel shows training progress and the result, and disables Retrain while training.
+- **Checked by hand:** in a 375×812 browser with synthetic frames, the bracketing panel and Model panel rendered, and a nudge tap reached the server as `missed_ad_nudge`.
+- **Not checked:** I didn't run a real retrain. It would extract features and write a model and a `training_runs` row into the real `hush.db`. It's covered by stubbed tests here, and `train_model` itself is covered by `test_train.py`.
+- **Smaller buttons (after review).** Wrong mute and Missed ad were 25% of the screen height each. That was more than needed, so they're now at least 12% (`.big-btn`), which leaves more of the page for the recent frames.
+- **The Model panel names the active model (after review).** Before any retrain it used to say just "Model". Now it shows the active model and its cross-validated AUC, e.g. `classifier_20261121_1830 · AUC 0.950` (`HushApp._describe_model`). It's set whenever a model loads, and a retrain's "New model active: …" message replaces it until the next load.
+- **Edges shown as frame pairs (after review).** With only one frame per edge, checking a boundary meant stepping back to see the previous frame, then forward again.
+  - Each edge now shows the two frames on either side of the boundary, under a label: `content ◀── | ──▶ ad` for the start, `ad ◀── | ──▶ content` for the end, with a yellow divider between them.
+  - The snapshot's `RemoteMissedAd` gained `before_start_id` and `after_end_id` for this. They're `None` when there's no such frame in history, and `after_end_id` is also `None` while the ad is still playing. The page shows "No earlier frame" or "Still playing" in those cases.
+- **The last-action panel can be dismissed (after review).**
+  - The panel has an ✕ in its corner. Dismissing it hides the panel and the dashed outlines on those frames, on that phone only.
+  - The page remembers the dismissed action by its label and frame ids, so the next poll doesn't bring it back, but a new action does show.
+  - It's purely client-side. The server's undo target doesn't change, so a dismissed action can't be undone from the phone.
+- **Verified in the real app:** Wrong mute during a real false mute, and the Missed ad flow.
+- **Also verified in the real app:** Retrain from the phone, Pause/Resume from the phone, and desktop A/C/N/X relabeling.

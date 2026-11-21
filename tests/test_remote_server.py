@@ -7,7 +7,9 @@ from fastapi.testclient import TestClient
 
 from hush.frame_pipeline import CorrectionRecord, FrameResult
 from hush.remote_server import (
-    CMD_PAUSE, CMD_RELABEL, CMD_UNDO, CMD_WRONG_MUTE, STATUS_STARTING,
+    CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
+    CMD_MISSED_AD_START, CMD_PAUSE, CMD_RELABEL, CMD_RETRAIN, CMD_UNDO, CMD_WRONG_MUTE,
+    STATUS_STARTING, TRAINING_RUNNING, RemoteTraining,
     RemoteServer, RemoteSnapshot, load_page, remote_port_to_use, remote_url,
 )
 
@@ -73,6 +75,38 @@ class TestSnapshot:
         assert snap.last_action.label == "content"
         assert snap.last_action.frame_ids == ("a.jpg", "b.jpg")
 
+    def test_missed_ad_range(self):
+        from hush.corrections import MissedAdRange
+        frames = [_frame(f"/x/{i:02d}.jpg") for i in range(10)]
+        rng = MissedAdRange(frames, interval_s=2.0)  # no features: fallback, 5 back
+        snap = RemoteSnapshot.from_monitor(
+            "MUTED", "MUTED", frames, None, False, missed_ad=rng, interval_s=2.0)
+        assert snap.to_json()["missed_ad"] == {
+            "is_open": True, "start_id": "05.jpg", "end_id": "09.jpg",
+            "n_frames": 5, "seconds": 10.0,
+            "before_start_id": "04.jpg", "after_end_id": None,  # still playing
+        }
+
+    def test_closed_range_neighbors(self):
+        from hush.corrections import EDGE_END, EDGE_START, MissedAdRange
+        frames = [_frame(f"/x/{i:02d}.jpg") for i in range(10)]
+        rng = MissedAdRange(frames, interval_s=2.0)
+        rng.close(frames)
+        rng.nudge(frames, EDGE_END, -1)
+        for _ in range(10):
+            rng.nudge(frames, EDGE_START, -1)  # back to the oldest frame
+        missed_ad = RemoteSnapshot.from_monitor(
+            "MUTED", "MUTED", frames, None, False, missed_ad=rng, interval_s=2.0,
+        ).missed_ad
+        assert (missed_ad.before_start_id, missed_ad.start_id) == (None, "00.jpg")
+        assert (missed_ad.end_id, missed_ad.after_end_id) == ("08.jpg", "09.jpg")
+
+    def test_training_status(self):
+        training = RemoteTraining(state=TRAINING_RUNNING, text="Training: 40%")
+        snap = RemoteSnapshot.from_monitor(
+            "LIVE", "LIVE", [], None, False, training=training)
+        assert snap.to_json()["training"] == {"state": "running", "text": "Training: 40%"}
+
     def test_json_omits_file_paths(self):
         snap = RemoteSnapshot.from_monitor(
             "LIVE", "LIVE", [_frame("/secret/dir/a.jpg")], None, False)
@@ -119,6 +153,11 @@ class TestCommands:
         ("/api/wrong-mute", CMD_WRONG_MUTE),
         ("/api/undo", CMD_UNDO),
         ("/api/pause", CMD_PAUSE),
+        ("/api/missed-ad/start", CMD_MISSED_AD_START),
+        ("/api/missed-ad/end", CMD_MISSED_AD_END),
+        ("/api/missed-ad/mark", CMD_MISSED_AD_MARK),
+        ("/api/missed-ad/cancel", CMD_MISSED_AD_CANCEL),
+        ("/api/retrain", CMD_RETRAIN),
     ])
     def test_simple_commands(self, client, commands, path, name):
         assert client.post(path).json() == {"ok": True}
@@ -140,6 +179,20 @@ class TestCommands:
         _publish(server, _frame("/x/a.jpg"))
         resp = client.post("/api/relabel", json={"frame_id": "zzz.jpg", "label": "ad"})
         assert resp.status_code == 400
+        assert commands == []
+
+    def test_nudge(self, client, commands):
+        resp = client.post("/api/missed-ad/nudge", json={"edge": "start", "delta": -1})
+        assert resp.status_code == 200
+        assert commands == [(CMD_MISSED_AD_NUDGE, {"edge": "start", "delta": -1})]
+
+    @pytest.mark.parametrize("body", [
+        {"edge": "middle", "delta": 1},
+        {"edge": "end", "delta": 5},
+        {"edge": "start"},
+    ])
+    def test_nudge_rejects_bad_body(self, client, commands, body):
+        assert client.post("/api/missed-ad/nudge", json=body).status_code == 422
         assert commands == []
 
     def test_get_does_not_run_commands(self, client, commands):

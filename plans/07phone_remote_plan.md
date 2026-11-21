@@ -1,6 +1,6 @@
 # Phone Remote — Plan
 
-**Status:** IN PROGRESS. Phases 1–3 complete.
+**Status:** COMPLETE (all four phases). Awaiting real-app verification before merging to `main`.
 
 ---
 

@@ -38,18 +38,62 @@
   #status[data-status="OFFLINE"]  { color: var(--yellow); }
   #pause-btn { background: var(--panel); padding: 10px 14px; font-size: 0.95rem; }
 
-  #fix-mute {
-    display: block; width: 100%; min-height: 25vh; margin-bottom: 12px;
-    background: var(--green); font-size: 2rem; font-weight: 700; line-height: 1.2;
+  #actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+  #actions.hidden { display: none; }
+  .big-btn { min-height: 12vh; font-size: 1.6rem; font-weight: 700; line-height: 1.2; }
+  .big-btn small { display: block; font-size: 0.9rem; font-weight: 400; opacity: 0.9; margin-top: 6px; }
+  #fix-mute { background: var(--green); }
+  #missed-btn { background: var(--red); }
+
+  #bracket { display: none; background: var(--panel); border-radius: 10px; padding: 10px; margin-bottom: 12px; }
+  #bracket.visible { display: block; }
+  #bracket-summary { font-size: 1.1rem; margin-bottom: 10px; text-align: center; }
+  .edge { margin-bottom: 14px; }
+  .edge-title { font-size: 0.9rem; color: var(--muted-text); margin-bottom: 4px; }
+  /* "content <--- | ---> ad": names the two sides of the boundary. */
+  .boundary-arrows {
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+    font-size: 0.95rem; font-weight: 600; margin-bottom: 4px;
   }
-  #fix-mute small { display: block; font-size: 1rem; font-weight: 400; opacity: 0.9; }
+  .boundary-arrows .left { text-align: right; padding-right: 6px; }
+  .boundary-arrows .right { padding-left: 6px; }
+  .boundary-arrows .mark { color: var(--yellow); font-size: 1.3rem; }
+  .boundary-arrows .is-content { color: #2ecc71; }
+  .boundary-arrows .is-mute { color: #e74c3c; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0; }
+  .pair .side { position: relative; }
+  .pair .side + .side { border-left: 3px solid var(--yellow); }
+  .pair img, .pair .empty {
+    display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #000;
+  }
+  .pair .empty {
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    font-size: 0.8rem; color: var(--muted-text); padding: 4px;
+  }
+  .edge-nudge { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+  .edge-nudge button { background: #34495e; padding: 14px; font-size: 1.1rem; }
+  #bracket-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  #bracket-buttons button { padding: 18px 4px; font-size: 1.2rem; font-weight: 700; }
+  #over-btn { background: var(--orange); grid-column: span 2; }
+  #mark-btn { background: var(--red); }
+  #cancel-bracket-btn { background: #34495e; }
+
+  #model { background: var(--panel); border-radius: 10px; padding: 10px; margin-bottom: 12px;
+           display: flex; align-items: center; gap: 10px; }
+  #training-text { flex: 1; font-size: 0.95rem; color: var(--muted-text); }
+  #retrain-btn { background: var(--blue); padding: 12px 16px; }
 
   #last-action {
     display: none; background: var(--panel); border-radius: 10px;
     padding: 10px; margin-bottom: 12px;
   }
   #last-action.visible { display: block; }
-  #last-action-text { font-size: 1rem; margin-bottom: 8px; }
+  #last-action-top { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+  #last-action-text { flex: 1; font-size: 1rem; }
+  #dismiss-btn {
+    background: none; color: var(--muted-text); font-size: 1.2rem;
+    width: 36px; height: 36px; margin: -8px -6px 0 0;
+  }
   #last-action-strip { display: flex; gap: 4px; overflow-x: auto; margin-bottom: 10px; }
   #last-action-strip img { height: 54px; border-radius: 4px; flex: none; }
   #undo-btn { width: 100%; padding: 14px; font-size: 1.2rem; background: var(--blue); }
@@ -98,15 +142,66 @@
   <button id="pause-btn" type="button">Pause</button>
 </div>
 
-<button id="fix-mute" type="button" disabled>
-  Wrong mute
-  <small>Unmute and mark as content</small>
-</button>
+<div id="actions">
+  <button id="fix-mute" class="big-btn" type="button" disabled>
+    Wrong mute
+    <small>Unmute and mark as content</small>
+  </button>
+  <button id="missed-btn" class="big-btn" type="button">
+    Missed ad
+    <small>Mute and mark the range</small>
+  </button>
+</div>
+
+<div id="bracket">
+  <div id="bracket-summary"></div>
+  <div class="edge">
+    <div class="edge-title">Where the ad starts</div>
+    <div class="boundary-arrows">
+      <span class="left is-content">content ◀──</span><span class="mark">|</span><span class="right is-mute">──▶ ad</span>
+    </div>
+    <div class="pair">
+      <div class="side"><img id="before-start-img" alt=""><div class="empty" id="before-start-empty">No earlier frame</div></div>
+      <div class="side"><img id="start-img" alt=""></div>
+    </div>
+    <div class="edge-nudge">
+      <button type="button" data-edge="start" data-delta="-1">◀ Earlier</button>
+      <button type="button" data-edge="start" data-delta="1">Later ▶</button>
+    </div>
+  </div>
+  <div class="edge">
+    <div class="edge-title" id="end-title">Where the ad ends</div>
+    <div class="boundary-arrows">
+      <span class="left is-mute">ad ◀──</span><span class="mark">|</span><span class="right is-content">──▶ content</span>
+    </div>
+    <div class="pair">
+      <div class="side"><img id="end-img" alt=""></div>
+      <div class="side"><img id="after-end-img" alt=""><div class="empty" id="after-end-empty"></div></div>
+    </div>
+    <div class="edge-nudge" id="end-nudge">
+      <button type="button" data-edge="end" data-delta="-1">◀ Earlier</button>
+      <button type="button" data-edge="end" data-delta="1">Later ▶</button>
+    </div>
+  </div>
+  <div id="bracket-buttons">
+    <button id="over-btn" type="button">Ad over</button>
+    <button id="mark-btn" type="button">Mark as ad</button>
+    <button id="cancel-bracket-btn" type="button">Cancel</button>
+  </div>
+</div>
 
 <div id="last-action">
-  <div id="last-action-text"></div>
+  <div id="last-action-top">
+    <div id="last-action-text"></div>
+    <button id="dismiss-btn" type="button" aria-label="Dismiss">✕</button>
+  </div>
   <div id="last-action-strip"></div>
   <button id="undo-btn" type="button">Undo</button>
+</div>
+
+<div id="model">
+  <div id="training-text"></div>
+  <button id="retrain-btn" type="button">Retrain</button>
 </div>
 
 <h2>Recent frames (tap to view and relabel)</h2>
@@ -142,6 +237,8 @@ const LABEL_CLASS = {
 
 const el = (id) => document.getElementById(id);
 let viewingId = null;
+let dismissedAction = null;  // actionKey of the last-action panel the user closed
+let lastState = null;
 let pollTimer = null;
 const cells = new Map();  // frame_id -> cell element, reused across polls
 
@@ -174,7 +271,8 @@ async function poll() {
   try {
     const resp = await fetch("/api/state", {cache: "no-store"});
     if (!resp.ok) throw new Error(resp.status);
-    render(await resp.json());
+    lastState = await resp.json();
+    render(lastState);
   } catch (e) {
     showOffline();
   }
@@ -192,9 +290,56 @@ function render(state) {
   status.textContent = state.status_text;
   el("pause-btn").textContent = state.status === "PAUSED" ? "Resume" : "Pause";
   el("fix-mute").disabled = !state.can_fix_mute;
-  renderLastAction(state.last_action);
-  renderFrames(state.frames, state.last_action);
+  renderBracket(state.missed_ad);
+  renderTraining(state.training);
+  // A dismissed action stays hidden until a different one comes along.
+  const action = state.last_action && actionKey(state.last_action) !== dismissedAction
+    ? state.last_action : null;
+  renderLastAction(action);
+  renderFrames(state.frames, action);
   renderViewer(state.frames);
+}
+
+function renderBracket(range) {
+  el("actions").classList.toggle("hidden", Boolean(range));
+  el("bracket").classList.toggle("visible", Boolean(range));
+  if (!range) return;
+  el("bracket-summary").textContent = range.is_open
+    ? `Ad playing: ${range.n_frames} frames so far (${range.seconds} s)`
+    : `${range.n_frames} frames (${range.seconds} s)`;
+  setSide("before-start", range.before_start_id, "No earlier frame");
+  setImage(el("start-img"), range.start_id);
+  setImage(el("end-img"), range.end_id);
+  setSide("after-end", range.after_end_id,
+          range.is_open ? "Still playing" : "No later frame");
+  el("end-title").textContent = range.is_open
+    ? "Where the ad ends (tap Ad over when it does)" : "Where the ad ends";
+  for (const b of el("end-nudge").querySelectorAll("button")) b.disabled = range.is_open;
+  el("over-btn").style.display = range.is_open ? "" : "none";
+}
+
+/** One side of a boundary pair: the frame, or a note when there isn't one. */
+function setSide(prefix, frameId, emptyText) {
+  const img = el(prefix + "-img");
+  const empty = el(prefix + "-empty");
+  img.style.display = frameId ? "" : "none";
+  empty.style.display = frameId ? "none" : "";
+  empty.textContent = emptyText;
+  if (frameId) setImage(img, frameId);
+}
+
+function setImage(img, frameId) {
+  const url = thumbUrl(frameId);
+  if (img.getAttribute("src") !== url) img.src = url;
+}
+
+function renderTraining(training) {
+  el("training-text").textContent = training.text || "No model loaded";
+  el("retrain-btn").disabled = training.state === "running";
+}
+
+function actionKey(action) {
+  return action.label + ":" + action.frame_ids.join(",");
 }
 
 function renderLastAction(action) {
@@ -314,7 +459,21 @@ function stopPolling() {
 }
 
 el("fix-mute").addEventListener("click", () => post("/api/wrong-mute"));
+el("missed-btn").addEventListener("click", () => post("/api/missed-ad/start"));
+el("over-btn").addEventListener("click", () => post("/api/missed-ad/end"));
+el("mark-btn").addEventListener("click", () => post("/api/missed-ad/mark"));
+el("cancel-bracket-btn").addEventListener("click", () => post("/api/missed-ad/cancel"));
+for (const button of el("bracket").querySelectorAll("[data-edge]")) {
+  button.addEventListener("click", () => post("/api/missed-ad/nudge", {
+    edge: button.dataset.edge, delta: Number(button.dataset.delta),
+  }));
+}
+el("retrain-btn").addEventListener("click", () => post("/api/retrain"));
 el("undo-btn").addEventListener("click", () => post("/api/undo"));
+el("dismiss-btn").addEventListener("click", () => {
+  if (lastState && lastState.last_action) dismissedAction = actionKey(lastState.last_action);
+  if (lastState) render(lastState);
+});
 el("pause-btn").addEventListener("click", () => post("/api/pause"));
 el("close-btn").addEventListener("click", closeViewer);
 for (const button of el("viewer-labels").querySelectorAll("[data-label]")) {

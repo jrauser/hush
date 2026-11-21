@@ -3,7 +3,7 @@
 import logging
 import os
 
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -17,40 +17,10 @@ from PyQt6.QtWidgets import (
 )
 
 from hush.label_store import LabelStore
-from hush.train import EXTRACTORS, TrainResult, TrainingError, default_model_path, train_model
+from hush.train import EXTRACTORS, TrainResult, default_model_path
+from hush.train_worker import TrainWorker
 
 logger = logging.getLogger(__name__)
-
-
-class _TrainWorker(QThread):
-    """Runs train_model() off the GUI thread, forwarding progress via signals."""
-
-    progress = pyqtSignal(str, int, int)   # stage, current, total
-    finished = pyqtSignal(object)          # TrainResult on success
-    failed = pyqtSignal(str)               # error message
-
-    def __init__(self, db_path, model_out=None, extractor_name='resnet50', notes=None):
-        super().__init__()
-        self.db_path = db_path
-        self.model_out = model_out
-        self.extractor_name = extractor_name
-        self.notes = notes
-
-    def run(self):
-        try:
-            result = train_model(
-                db_path=self.db_path,
-                model_out=self.model_out,
-                extractor_name=self.extractor_name,
-                notes=self.notes,
-                on_progress=lambda stage, cur, total: self.progress.emit(stage, cur, total),
-            )
-            self.finished.emit(result)
-        except TrainingError as exc:
-            self.failed.emit(str(exc))
-        except Exception as exc:
-            logger.exception("Training failed unexpectedly")
-            self.failed.emit(f"Unexpected error: {exc}")
 
 
 class TrainDialog(QDialog):
@@ -215,11 +185,11 @@ class TrainDialog(QDialog):
         self._cv_bar.setMaximum(0)  # indeterminate until CV starts
 
         extractor_name = self._extractor_combo.currentText()
-        self._worker = _TrainWorker(
-            self._db_path, model_out=model_out, extractor_name=extractor_name
+        self._worker = TrainWorker(
+            self._db_path, extractor_name=extractor_name, model_out=model_out
         )
         self._worker.progress.connect(self._on_progress)
-        self._worker.finished.connect(self._on_finished)
+        self._worker.succeeded.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
 
