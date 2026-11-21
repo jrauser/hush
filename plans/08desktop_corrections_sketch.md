@@ -20,6 +20,20 @@ On the phone, bracketing needed a special panel because the screen is small. The
 
 If I start a missed-ad range on one device, the other should show it too. It's the same range.
 
+## The grid holds still while I'm selecting
+
+Today the live grid keeps moving: new frames fill the top row, and every time a row fills, everything shifts down a row. Trying to click or shift-click a frame that keeps moving is hard. This already bites when relabeling, and it would make bracketing on the desktop miserable.
+
+So while anything is selected, the desktop grid should stop redrawing. Monitoring carries on underneath: frames are still classified, Hush still mutes and unmutes, and the phone stays live. The header should make it obvious that the display is paused, something like "Display paused · 6 new frames · Esc to resume". Pressing Esc clears the selection and the grid catches up.
+
+If the display stays paused so long that a frame on screen is about to age out of the history (a few minutes), just resume rather than show frames that are gone.
+
+## Selection sticks after relabeling
+
+A small thing to fix while I'm at it: when I select frames and relabel them, the selection goes away. It should stay, so I can check the result or change my mind. Esc deselects everything (and, per above, resumes the display).
+
+In Training Data mode with a filter like "Unlabeled", relabeled frames drop out of view. They shouldn't stay selected invisibly, because the next keypress would relabel frames I can't see. Keep only the frames that are still visible.
+
 ## Feedback
 
 The status bar should tell me what just happened ("Marked 7 frames as content · Ctrl+Z to undo"), show training progress, and show the active model with its AUC.
