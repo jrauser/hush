@@ -114,3 +114,5 @@
   - It's purely client-side. The server's undo target doesn't change, so a dismissed action can't be undone from the phone.
 - **Verified in the real app:** Wrong mute during a real false mute, and the Missed ad flow.
 - **Also verified in the real app:** Retrain from the phone, Pause/Resume from the phone, and desktop A/C/N/X relabeling.
+- **Also verified in the real app:** turning the remote on and off in Settings, and training from the desktop Train dialog after its worker moved.
+- **Undo verified in the real app (2026-11-21),** after a real correction. That was the last merge check, so `phone-remote` is merged to `main`.

@@ -2,9 +2,16 @@
 
 ## Where things stand
 
-Shipped through feature 06. The working system is the v2 Chrome extension + PyQt6 desktop app, with in-app training, a model browser, score sort for finding labeling errors, and a double-clickable `Hush.app` launcher on macOS. See `README.md` for how to use it.
+Shipped through feature 07. The working system is the v2 Chrome extension + PyQt6 desktop app, with:
 
-Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model with the same feature extractor now swaps only the classifier, so the mute state, history and temp frames survive a mid-game model change. Phase 1 is merged to `main`. Phases 2–4 are done on the `phone-remote` branch: an opt-in phone page with Wrong mute, Missed ad (bracket, nudge, mark), Retrain with a hot-swap, Undo, tap-to-view-and-relabel and Pause. Merging to `main` waits on the verification item below.
+- in-app training and a model browser;
+- score sort for finding labeling errors;
+- a double-clickable `Hush.app` launcher on macOS;
+- an opt-in phone remote. Wrong mute, Missed ad (bracket, nudge, mark), Retrain with a hot-swap, Undo, tap-to-view-and-relabel and Pause all work from a phone on the same Wi-Fi.
+
+See `README.md` for how to use it.
+
+Next is feature 08: the same corrections in the desktop's Monitor mode. Its sketch is a draft waiting for review, and there's no plan yet.
 
 ## Feature index
 
@@ -49,18 +56,5 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 ## Open items
 
 - **Choosing a model in Settings doesn't load it until restart (suspected, not checked in the app).** `SettingsDialog._on_accept` saves the settings before emitting `settings_changed`. So `HushApp._apply_settings` compares the new model with the value that was just saved, always finds them equal, and never loads the model. The Models button is unaffected.
-- **Finish verifying the phone remote before merging `phone-remote`.** Already confirmed in the real app:
-  - the phone page and the tap-to-view frame viewer;
-  - the Settings checkbox with its port field;
-  - **Wrong mute** during a real false mute;
-  - the **Missed ad** flow (mute, bracket, Mark);
-  - **Retrain** from the phone;
-  - Pause/Resume from the phone;
-  - desktop live relabeling with A/C/N/X.
-
-  Still to check:
-  - Undo after a real Wrong mute or Mark.
-  - Turning the remote off in Settings: the page should stop responding.
-  - The Train dialog on the desktop still works (its worker moved to `train_worker.py`).
-  - How good the Missed ad start guess is. This isn't a merge blocker; it's for tuning later. See the log line `Missed ad marked: … moved N frames`.
+- **Tune the Missed ad start guess.** Each Mark logs `Missed ad marked: N frames; start guess=…, moved ±K frames`. Once there are enough of those lines, check how often the change-point guess lands within a frame or two of where the start ends up, and adjust `CHANGE_POINT_MAX_RATIO` in `corrections.py` if needed.
 - **SQLite connections are never closed explicitly.** `LabelStore` has no `close()`. `train.py`, `model_browser.py`, `train_dialog.py` and `settings_dialog.py` each open their own connection and rely on garbage collection to close it. That causes an intermittent `ResourceWarning` in the test suite.
