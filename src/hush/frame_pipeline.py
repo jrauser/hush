@@ -48,6 +48,16 @@ class FrameResult:
     muted: bool = False           # FSM mute state after this frame
     features: Optional[np.ndarray] = None  # extractor output, shape [D]
 
+    @property
+    def frame_id(self) -> str:
+        """Stable identifier: the file name, unchanged when relabel moves the file."""
+        return os.path.basename(self.path)
+
+    @property
+    def display_label(self) -> str:
+        """The user's label if there is one, else the classifier's prediction."""
+        return self.user_label if self.relabeled else self.pred_label
+
 
 @dataclass(frozen=True)
 class CorrectionRecord:

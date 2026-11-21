@@ -7,6 +7,7 @@ from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QCheckBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -27,6 +28,17 @@ KEY_BULK_INTERVAL = 'bulk_interval'
 KEY_MUTE_DELAY = 'mute_delay'
 KEY_UNMUTE_DELAY = 'unmute_delay'
 KEY_SCREENSHOT_DIR = 'screenshot_dir'
+KEY_REMOTE_ENABLED = 'remote_enabled'
+KEY_REMOTE_PORT = 'remote_port'
+
+DEFAULT_REMOTE_PORT = 5150
+MIN_UNPRIVILEGED_PORT = 1024
+MAX_PORT = 65535
+
+
+def setting_is_true(value) -> bool:
+    """Settings are stored as strings; booleans round-trip as 'True'/'False'."""
+    return str(value) == str(True)
 
 
 class SettingsDialog(QDialog):
@@ -115,6 +127,25 @@ class SettingsDialog(QDialog):
         dir_row.addWidget(dir_browse)
         form.addRow("Screenshot directory:", dir_row)
 
+        # Phone remote
+        remote_row = QHBoxLayout()
+        self._remote_check = QCheckBox()
+        remote_row.addWidget(self._remote_check)
+        remote_row.addWidget(QLabel("port"))
+        self._remote_spin = QSpinBox()
+        self._remote_spin.setRange(MIN_UNPRIVILEGED_PORT, MAX_PORT)
+        self._remote_spin.setFixedWidth(90)
+        self._remote_spin.setValue(int(self._values.get(KEY_REMOTE_PORT, DEFAULT_REMOTE_PORT)))
+        remote_row.addWidget(self._remote_spin)
+        # The port only matters while the remote is on.
+        self._remote_check.toggled.connect(self._remote_spin.setEnabled)
+        enabled = setting_is_true(self._values.get(KEY_REMOTE_ENABLED))
+        self._remote_check.setChecked(enabled)
+        self._remote_spin.setEnabled(enabled)
+        remote_row.addStretch(1)
+        form.addRow("Phone remote:", remote_row)
+        form.addRow("", QLabel("No password: anyone on your Wi-Fi can open it."))
+
         outer.addLayout(form)
 
         buttons = QDialogButtonBox(
@@ -162,6 +193,8 @@ class SettingsDialog(QDialog):
             KEY_MUTE_DELAY: self._mute_spin.value(),
             KEY_UNMUTE_DELAY: self._unmute_spin.value(),
             KEY_SCREENSHOT_DIR: self._dir_edit.text().strip() or 'screenshots',
+            KEY_REMOTE_ENABLED: self._remote_check.isChecked(),
+            KEY_REMOTE_PORT: self._remote_spin.value(),
         }
 
         store = LabelStore(self._db_path)

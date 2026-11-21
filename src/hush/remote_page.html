@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Hush remote</title>
+<!--
+  Mobile ad blockers hide elements whose class or id contains "ad".
+  Never use "ad" in a class or id: the "ad" label is styled as "lbl-mute".
+-->
+<style>
+  :root {
+    --bg: #1a252f; --panel: #2c3e50; --text: #ecf0f1; --muted-text: #95a5a6;
+    --red: #c0392b; --green: #27ae60; --gray: #7f8c8d; --purple: #8e44ad;
+    --orange: #e67e22; --yellow: #f1c40f; --blue: #2980b9;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    padding: 12px 12px calc(24px + env(safe-area-inset-bottom));
+  }
+  body.viewing { overflow: hidden; }
+  button { font: inherit; color: white; border: none; border-radius: 10px; cursor: pointer; }
+  button:disabled { opacity: 0.35; }
+
+  #topbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  #status {
+    flex: 1; font-size: 1.4rem; font-weight: 700; padding: 8px 12px;
+    border-radius: 10px; background: var(--panel);
+  }
+  #status[data-status="LIVE"]     { color: #2ecc71; }
+  #status[data-status="MUTED"]    { color: #e74c3c; }
+  #status[data-status="OVERRIDE"],
+  #status[data-status="PAUSED"],
+  #status[data-status="NO MODEL"] { color: var(--orange); }
+  #status[data-status="OFFLINE"]  { color: var(--yellow); }
+  #pause-btn { background: var(--panel); padding: 10px 14px; font-size: 0.95rem; }
+
+  #fix-mute {
+    display: block; width: 100%; min-height: 25vh; margin-bottom: 12px;
+    background: var(--green); font-size: 2rem; font-weight: 700; line-height: 1.2;
+  }
+  #fix-mute small { display: block; font-size: 1rem; font-weight: 400; opacity: 0.9; }
+
+  #last-action {
+    display: none; background: var(--panel); border-radius: 10px;
+    padding: 10px; margin-bottom: 12px;
+  }
+  #last-action.visible { display: block; }
+  #last-action-text { font-size: 1rem; margin-bottom: 8px; }
+  #last-action-strip { display: flex; gap: 4px; overflow-x: auto; margin-bottom: 10px; }
+  #last-action-strip img { height: 54px; border-radius: 4px; flex: none; }
+  #undo-btn { width: 100%; padding: 14px; font-size: 1.2rem; background: var(--blue); }
+
+  h2 { font-size: 0.9rem; font-weight: 600; color: var(--muted-text); margin: 4px 0 8px; }
+  #frames { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; }
+  .cell { border: 3px solid transparent; border-radius: 6px; overflow: hidden; position: relative; }
+  .cell img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #000; }
+  .cell .caption { font-size: 0.7rem; text-align: center; padding: 2px; color: white; }
+  .cell.marked { outline: 2px dashed white; outline-offset: -5px; }
+  .lbl-mute    { border-color: var(--red); }     .lbl-mute .caption    { background: var(--red); }
+  .lbl-content { border-color: var(--green); }   .lbl-content .caption { background: var(--green); }
+  .lbl-neither { border-color: var(--gray); }    .lbl-neither .caption { background: var(--gray); }
+  .lbl-ignore  { border-color: var(--purple); }  .lbl-ignore .caption  { background: var(--purple); }
+  .unsure      { border-color: var(--orange) !important; }
+
+  /* Full-screen view of one tapped frame. It holds that frame still while
+     the grid behind it keeps updating. */
+  #viewer {
+    display: none; position: fixed; inset: 0; z-index: 10;
+    background: rgba(10, 15, 20, 0.96);
+    padding: calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));
+    flex-direction: column; gap: 12px;
+  }
+  #viewer.visible { display: flex; }
+  #viewer-top { display: flex; align-items: center; gap: 10px; }
+  #viewer-caption { flex: 1; font-size: 1.1rem; }
+  #close-btn { background: var(--panel); width: 48px; height: 48px; font-size: 1.4rem; }
+  #viewer-image-box { flex: 1; min-height: 0; display: flex; align-items: center; }
+  #viewer-image {
+    width: 100%; max-height: 100%; object-fit: contain;
+    border: 4px solid transparent; border-radius: 8px; background: #000;
+  }
+  #viewer-note { min-height: 1.2em; color: var(--yellow); text-align: center; }
+  #viewer-labels { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  #viewer-labels button { padding: 22px 4px; font-size: 1.3rem; font-weight: 700; }
+  #viewer-labels .lbl-mute    { background: var(--red); }
+  #viewer-labels .lbl-content { background: var(--green); }
+  #viewer-labels .lbl-neither { background: var(--gray); }
+  #viewer-labels .lbl-ignore  { background: var(--purple); }
+</style>
+</head>
+<body>
+<div id="topbar">
+  <div id="status" data-status="STARTING">Connecting…</div>
+  <button id="pause-btn" type="button">Pause</button>
+</div>
+
+<button id="fix-mute" type="button" disabled>
+  Wrong mute
+  <small>Unmute and mark as content</small>
+</button>
+
+<div id="last-action">
+  <div id="last-action-text"></div>
+  <div id="last-action-strip"></div>
+  <button id="undo-btn" type="button">Undo</button>
+</div>
+
+<h2>Recent frames (tap to view and relabel)</h2>
+<div id="frames"></div>
+
+<div id="viewer" role="dialog" aria-modal="true">
+  <div id="viewer-top">
+    <div id="viewer-caption"></div>
+    <button id="close-btn" type="button" aria-label="Close">✕</button>
+  </div>
+  <div id="viewer-image-box"><img id="viewer-image" alt=""></div>
+  <div id="viewer-note"></div>
+  <div id="viewer-labels">
+    <button type="button" class="lbl-mute" data-label="ad">Ad</button>
+    <button type="button" class="lbl-content" data-label="content">Content</button>
+    <button type="button" class="lbl-neither" data-label="neither">Neither</button>
+    <button type="button" class="lbl-ignore" data-label="ignore">Ignore</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+const POLL_MS = 2000;
+const POST_ACTION_POLL_MS = 300;
+const LABEL_BORDER = {
+  ad: "var(--red)", content: "var(--green)", neither: "var(--gray)", ignore: "var(--purple)",
+};
+// Never use the label name itself as a class (see the note in <head>).
+const LABEL_CLASS = {
+  ad: "lbl-mute", content: "lbl-content", neither: "lbl-neither", ignore: "lbl-ignore",
+};
+
+const el = (id) => document.getElementById(id);
+let viewingId = null;
+let pollTimer = null;
+const cells = new Map();  // frame_id -> cell element, reused across polls
+
+function thumbUrl(frameId) {
+  return "/thumb/" + encodeURIComponent(frameId);
+}
+
+function caption(frame) {
+  return `${frame.label} · ${Math.round(frame.prob_ad * 100)}% ad${frame.relabeled ? " ✓" : ""}`;
+}
+
+/** POST an action. Returns true if Hush accepted it. */
+async function post(path, body) {
+  let ok = false;
+  try {
+    const resp = await fetch(path, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    ok = resp.ok;
+  } catch (e) {
+    showOffline();
+  }
+  setTimeout(poll, POST_ACTION_POLL_MS);
+  return ok;
+}
+
+async function poll() {
+  try {
+    const resp = await fetch("/api/state", {cache: "no-store"});
+    if (!resp.ok) throw new Error(resp.status);
+    render(await resp.json());
+  } catch (e) {
+    showOffline();
+  }
+}
+
+function showOffline() {
+  const status = el("status");
+  status.dataset.status = "OFFLINE";
+  status.textContent = "Can't reach Hush";
+}
+
+function render(state) {
+  const status = el("status");
+  status.dataset.status = state.status;
+  status.textContent = state.status_text;
+  el("pause-btn").textContent = state.status === "PAUSED" ? "Resume" : "Pause";
+  el("fix-mute").disabled = !state.can_fix_mute;
+  renderLastAction(state.last_action);
+  renderFrames(state.frames, state.last_action);
+  renderViewer(state.frames);
+}
+
+function renderLastAction(action) {
+  const panel = el("last-action");
+  if (!action) {
+    panel.classList.remove("visible");
+    return;
+  }
+  const n = action.frame_ids.length;
+  el("last-action-text").textContent =
+    `Marked ${n} frame${n === 1 ? "" : "s"} as ${action.label}`;
+  const strip = el("last-action-strip");
+  if (strip.dataset.ids !== action.frame_ids.join(",")) {
+    strip.dataset.ids = action.frame_ids.join(",");
+    strip.replaceChildren(...action.frame_ids.map((id) => {
+      const img = document.createElement("img");
+      img.src = thumbUrl(id);
+      img.alt = "";
+      img.addEventListener("click", () => openViewer(id));
+      return img;
+    }));
+  }
+  panel.classList.add("visible");
+}
+
+function renderFrames(frames, action) {
+  const marked = new Set(action ? action.frame_ids : []);
+  const live = new Set();
+  const ordered = frames.map((f) => {
+    live.add(f.frame_id);
+    const cell = cells.get(f.frame_id) || makeCell(f.frame_id);
+    cell.frame = f;
+    cell.className = "cell " + LABEL_CLASS[f.label];
+    cell.classList.toggle("unsure", f.uncertain);
+    cell.classList.toggle("marked", marked.has(f.frame_id));
+    cell.querySelector(".caption").textContent =
+      `${f.label} ${Math.round(f.prob_ad * 100)}%${f.relabeled ? " ✓" : ""}`;
+    return cell;
+  });
+  for (const id of [...cells.keys()]) {
+    if (!live.has(id)) cells.delete(id);
+  }
+  el("frames").replaceChildren(...ordered);
+}
+
+function makeCell(frameId) {
+  const cell = document.createElement("div");
+  const img = document.createElement("img");
+  img.src = thumbUrl(frameId);
+  img.loading = "lazy";
+  img.alt = "";
+  const cap = document.createElement("div");
+  cap.className = "caption";
+  cell.append(img, cap);
+  cell.addEventListener("click", () => openViewer(frameId));
+  cells.set(frameId, cell);
+  return cell;
+}
+
+// ── Viewer ───────────────────────────────────────────────────────────────
+
+function openViewer(frameId) {
+  viewingId = frameId;
+  el("viewer-image").src = thumbUrl(frameId);
+  el("viewer-note").textContent = "";
+  const cell = cells.get(frameId);
+  showViewerFrame(cell ? cell.frame : null);
+  el("viewer").classList.add("visible");
+  document.body.classList.add("viewing");
+}
+
+function closeViewer() {
+  viewingId = null;
+  el("viewer").classList.remove("visible");
+  document.body.classList.remove("viewing");
+}
+
+/** Keep the open viewer's caption current; the image itself never changes. */
+function renderViewer(frames) {
+  if (!viewingId) return;
+  const frame = frames.find((f) => f.frame_id === viewingId);
+  if (frame) {
+    showViewerFrame(frame);
+  } else {
+    el("viewer-note").textContent = "This frame has aged out of Hush's history.";
+    for (const b of el("viewer-labels").querySelectorAll("button")) b.disabled = true;
+  }
+}
+
+function showViewerFrame(frame) {
+  el("viewer-caption").textContent = frame ? caption(frame) : "";
+  el("viewer-image").style.borderColor = frame ? LABEL_BORDER[frame.label] : "transparent";
+  for (const b of el("viewer-labels").querySelectorAll("button")) b.disabled = !frame;
+}
+
+async function labelViewedFrame(label) {
+  const frameId = viewingId;
+  if (!frameId) return;
+  if (await post("/api/relabel", {frame_id: frameId, label})) {
+    closeViewer();
+  } else {
+    el("viewer-note").textContent = "Couldn't relabel this frame.";
+  }
+}
+
+// ── Polling and wiring ──────────────────────────────────────────────────
+
+function startPolling() {
+  if (pollTimer) return;
+  poll();
+  pollTimer = setInterval(poll, POLL_MS);
+}
+
+function stopPolling() {
+  clearInterval(pollTimer);
+  pollTimer = null;
+}
+
+el("fix-mute").addEventListener("click", () => post("/api/wrong-mute"));
+el("undo-btn").addEventListener("click", () => post("/api/undo"));
+el("pause-btn").addEventListener("click", () => post("/api/pause"));
+el("close-btn").addEventListener("click", closeViewer);
+for (const button of el("viewer-labels").querySelectorAll("[data-label]")) {
+  button.addEventListener("click", () => labelViewedFrame(button.dataset.label));
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopPolling(); else startPolling();
+});
+
+startPolling();
+</script>
+</body>
+</html>

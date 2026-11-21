@@ -40,16 +40,21 @@ from PyQt6.QtWidgets import (
 )
 
 from hush.app_icon import app_icon
-from hush.frame_pipeline import FramePipeline, FrameResult, load_model
+from hush.corrections import last_mute_episode
+from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult, load_model
 from hush.label_store import LabelStore
 from hush.selection import SelectionManager
+from hush.remote_server import (
+    CMD_PAUSE, CMD_RELABEL, CMD_UNDO, CMD_WRONG_MUTE,
+    RemoteServer, RemoteSnapshot, remote_port_to_use, remote_url,
+)
 from hush.server import HushServer, FrameData
 from hush.model_browser import ModelBrowser
 from hush.train import score_labeled_frames
 from hush.settings_dialog import (
     KEY_ACTIVE_MODEL, KEY_BULK_INTERVAL, KEY_LIVE_INTERVAL,
-    KEY_MUTE_DELAY, KEY_SCREENSHOT_DIR, KEY_UNMUTE_DELAY,
-    SettingsDialog,
+    KEY_MUTE_DELAY, KEY_REMOTE_ENABLED, KEY_REMOTE_PORT, KEY_SCREENSHOT_DIR,
+    KEY_UNMUTE_DELAY, DEFAULT_REMOTE_PORT, SettingsDialog, setting_is_true,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,7 +76,9 @@ GRID_PADDING = 4
 CELL_W = THUMB_SIZE + 10 + GRID_PADDING
 CELL_H = THUMB_SIZE + 28 + GRID_PADDING
 GRID_MARGIN = 8
-HISTORY_SIZE = 40
+HISTORY_SIZE = 150        # frames kept (5 min at 2 s); the phone shows all of them
+LIVE_DISPLAY_SIZE = 40    # newest frames shown in the desktop grid
+REMOTE_STATUS_NOT_MONITORING = "NOT MONITORING"
 SLIDE_DURATION_MS = 300
 DEFAULT_MONITOR_INTERVAL = 2.0
 DEFAULT_BULK_INTERVAL = 7
@@ -108,6 +115,12 @@ class SignalBridge(QObject):
     frame_received = pyqtSignal(object)       # FrameData
     override_received = pyqtSignal(bool)      # muted
     connection_changed = pyqtSignal(bool)     # connected
+    remote_command = pyqtSignal(str, dict)    # phone remote: command name, args
+
+
+def _mute_frame_id(episode: list[FrameResult]) -> str:
+    """Identifies a mute episode by the frame where Hush muted."""
+    return next(r.frame_id for r in episode if r.fsm_action == "mute")
 
 
 # ── Thumbnail widget ──────────────────────────────────────────────────────────
@@ -129,7 +142,7 @@ class FrameThumb(QFrame):
         self.setFixedSize(THUMB_SIZE + 10, THUMB_SIZE + 28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        display_label = result.user_label if result.relabeled else result.pred_label
+        display_label = result.display_label
         uncertain = result.uncertain and not result.relabeled
 
         if selected:
@@ -326,6 +339,11 @@ class HushApp(QMainWindow):
         self._pending_user_unmuted = False
         self._pending_user_muted = False
 
+        # ── Phone remote state ───────────────────────────────────────────
+        self._remote: Optional[RemoteServer] = None
+        self._last_correction: Optional[CorrectionRecord] = None  # undo target
+        self._corrected_mute_id: Optional[str] = None  # last episode Wrong mute fixed
+
         # ── Bulk mode state ──────────────────────────────────────────────
         self._bulk_all_rows: list[dict] = []
         self._bulk_filtered_rows: list[dict] = []
@@ -352,6 +370,7 @@ class HushApp(QMainWindow):
         self._bridge.frame_received.connect(self._on_frame_received)
         self._bridge.override_received.connect(self._on_override)
         self._bridge.connection_changed.connect(self._on_connection_changed)
+        self._bridge.remote_command.connect(self._on_remote_command)
 
         # Server
         self._server = HushServer(
@@ -379,6 +398,7 @@ class HushApp(QMainWindow):
             self._bulk_controls.setVisible(True)
 
         self._server.start()
+        self._sync_remote()
         self._update_status()
 
     # ── UI construction ───────────────────────────────────────────────────────
@@ -722,6 +742,8 @@ class HushApp(QMainWindow):
         self._history.clear()
         self._pending_user_unmuted = False
         self._pending_user_muted = False
+        self._last_correction = None
+        self._corrected_mute_id = None
 
     # ── Model loading ─────────────────────────────────────────────────────────
 
@@ -800,6 +822,8 @@ class HushApp(QMainWindow):
             KEY_MUTE_DELAY:    self.args.mute_delay,
             KEY_UNMUTE_DELAY:  self.args.unmute_delay,
             KEY_SCREENSHOT_DIR: self.args.screenshot_dir,
+            KEY_REMOTE_ENABLED: self._store.get_setting(KEY_REMOTE_ENABLED, ''),
+            KEY_REMOTE_PORT: self._store.get_setting(KEY_REMOTE_PORT, '') or DEFAULT_REMOTE_PORT,
         }
         dialog = SettingsDialog(self.args.db, current, parent=self)
         dialog.settings_changed.connect(self._apply_settings)
@@ -826,6 +850,9 @@ class HushApp(QMainWindow):
             self._pipeline.fsm.unmute_delay = self.args.unmute_delay
 
         self.args.screenshot_dir = settings.get(KEY_SCREENSHOT_DIR, self.args.screenshot_dir)
+
+        self._sync_remote()
+        self._update_status()
 
     # ── Action button (Pause/Resume in Live, Start/Stop in Bulk) ─────────────
 
@@ -898,6 +925,11 @@ class HushApp(QMainWindow):
             old = self._history[0]
             self._sel.deselect(old.path)
             self._pipeline.delete_temp_file(old)
+
+        # The desktop grid shows only the newest frames; one is about to
+        # scroll off it, so it can't stay invisibly selected.
+        if len(self._history) >= LIVE_DISPLAY_SIZE:
+            self._sel.deselect(self._history[-LIVE_DISPLAY_SIZE].path)
 
         self._history.append(result)
         self._live_frame_count += 1
@@ -1069,10 +1101,14 @@ class HushApp(QMainWindow):
 
     # ── Helpers for visible items ─────────────────────────────────────────────
 
+    def _live_display_items(self) -> list[FrameResult]:
+        """Newest-first frames for the desktop grid (a window onto the history)."""
+        return list(reversed(self._history))[:LIVE_DISPLAY_SIZE]
+
     def _visible_keys(self) -> list[str]:
         """Return ordered list of paths for currently visible items."""
         if self._mode == MODE_LIVE:
-            return [r.path for r in reversed(self._history)]
+            return [r.path for r in self._live_display_items()]
         elif self._bulk_capturing:
             return [r.path for r in reversed(self._bulk_capture_items)]
         else:
@@ -1081,7 +1117,7 @@ class HushApp(QMainWindow):
     def _visible_items(self) -> list[FrameResult]:
         """Return ordered list of FrameResult for currently visible items."""
         if self._mode == MODE_LIVE:
-            return list(reversed(self._history))
+            return self._live_display_items()
         elif self._bulk_capturing:
             return list(reversed(self._bulk_capture_items))
         else:
@@ -1156,7 +1192,8 @@ class HushApp(QMainWindow):
         grid_width = max(self._scroll_area.viewport().width(), 600)
         n_cols = max(1, (grid_width - GRID_MARGIN * 2) // CELL_W)
 
-        n = len(self._history)
+        items = self._visible_items()
+        n = len(items)
         if n == 0:
             n_placeholders = n_cols
         else:
@@ -1175,7 +1212,6 @@ class HushApp(QMainWindow):
         )
         self._prev_n_placeholders = n_placeholders
 
-        items = self._visible_items()
         n_rows = max(1, total_cells // n_cols)
         self._grid_surface.setMinimumHeight(
             GRID_MARGIN * 2 + n_rows * CELL_H
@@ -1508,21 +1544,134 @@ class HushApp(QMainWindow):
             self._update_status_live()
         else:
             self._update_status_bulk()
+        self._publish_remote()
+
+    # ── Phone remote ──────────────────────────────────────────────────────────
+
+    def _sync_remote(self):
+        """Start, stop or move the phone remote to match the current settings."""
+        get = self._store.get_setting
+        wanted = remote_port_to_use(
+            cli_port=self.args.remote_port,
+            enabled=setting_is_true(get(KEY_REMOTE_ENABLED, '')),
+            port=int(get(KEY_REMOTE_PORT, '') or DEFAULT_REMOTE_PORT),
+        )
+        running = self._remote.port if self._remote else None
+        if wanted == running:
+            return
+        if self._remote:
+            logger.info("Stopping phone remote on port %d", self._remote.port)
+            self._remote.stop()
+            self._remote = None
+        if wanted is not None:
+            self._remote = RemoteServer(
+                wanted,
+                on_command=lambda name, args: self._bridge.remote_command.emit(name, args),
+            )
+            self._remote.start()
+            self._publish_remote()
+
+    def _remote_status_text(self) -> str:
+        """Status-bar suffix: where to point the phone, or why you can't."""
+        if not self._remote:
+            return ""
+        if self._remote.failed:
+            return f"  \u00b7  Phone remote: port {self._remote.port} unavailable"
+        return f"  \u00b7  Phone: {remote_url(self._remote.port)}"
+
+    def _publish_remote(self):
+        if not self._remote:
+            return
+        if self._mode == MODE_LIVE:
+            status = self._live_status_key()
+            status_text = STATUS_STYLES[status][0]
+        else:
+            status, status_text = REMOTE_STATUS_NOT_MONITORING, REMOTE_STATUS_NOT_MONITORING
+        self._remote.publish(RemoteSnapshot.from_monitor(
+            status=status,
+            status_text=status_text,
+            history=self._history,
+            last_correction=self._last_correction,
+            can_fix_mute=self._uncorrected_mute_episode() is not None,
+        ))
+
+    def _on_remote_command(self, name: str, args: dict):
+        handlers = {
+            CMD_WRONG_MUTE: self._remote_wrong_mute,
+            CMD_UNDO: self._remote_undo,
+            CMD_PAUSE: self._remote_pause,
+            CMD_RELABEL: self._remote_relabel,
+        }
+        handler = handlers.get(name)
+        if handler is None:
+            logger.warning("Unknown remote command: %s", name)
+            return
+        if self._mode != MODE_LIVE or not self._pipeline:
+            logger.info("Ignoring remote %s: not monitoring", name)
+            return
+        handler(**args)
+        self._render_grid()
+        self._update_status()
+
+    def _uncorrected_mute_episode(self) -> Optional[list[FrameResult]]:
+        """The last mute episode, unless the phone has already corrected it."""
+        episode = last_mute_episode(self._history)
+        if episode is None or _mute_frame_id(episode) == self._corrected_mute_id:
+            return None
+        return episode
+
+    def _remote_wrong_mute(self):
+        episode = self._uncorrected_mute_episode()
+        if episode is None:
+            logger.info("Wrong mute: no uncorrected mute episode in history")
+            return
+        if self._pipeline.fsm.muted:
+            # Same path as a manual unmute in the browser: the FSM enters its
+            # override and won't re-mute until it sees a run of content.
+            self._server.unmute()
+            self._pending_user_unmuted = True
+        self._last_correction = self._pipeline.relabel_frames(episode, "content")
+        self._corrected_mute_id = _mute_frame_id(episode)
+        logger.info(
+            "Wrong mute: marked %d frames as content (%s to %s)",
+            len(episode), episode[0].captured_at, episode[-1].captured_at,
+        )
+
+    def _remote_undo(self):
+        if self._last_correction is None:
+            logger.info("Undo: nothing to undo")
+            return
+        self._pipeline.undo_correction(self._last_correction)
+        logger.info("Undo: restored %d frames", len(self._last_correction.frames))
+        self._last_correction = None
+        self._corrected_mute_id = None  # let Wrong mute be used again
+
+    def _remote_pause(self):
+        self._toggle_pause_live()
+
+    def _remote_relabel(self, frame_id: str, label: str):
+        result = next((r for r in self._history if r.frame_id == frame_id), None)
+        if result is None:
+            logger.info("Relabel: frame %s is no longer in history", frame_id)
+            return
+        self._last_correction = self._pipeline.relabel_frames([result], label)
+
+    def _live_status_key(self) -> str:
+        """The live monitor's state, shared by the desktop header and the phone."""
+        if not self._pipeline:
+            return "NO MODEL"
+        if not self._server.extension.connected:
+            return "DISCONNECTED"
+        if self._pipeline.fsm._paused:
+            return "PAUSED"
+        if self._pipeline.fsm.override:
+            return "OVERRIDE"
+        if self._pipeline.fsm.muted:
+            return "MUTED"
+        return "LIVE"
 
     def _update_status_live(self):
-        if not self._pipeline:
-            state_key = "NO MODEL"
-        elif not self._server.extension.connected:
-            state_key = "DISCONNECTED"
-        elif self._pipeline.fsm._paused:
-            state_key = "PAUSED"
-        elif self._pipeline.fsm.override:
-            state_key = "OVERRIDE"
-        elif self._pipeline.fsm.muted:
-            state_key = "MUTED"
-        else:
-            state_key = "LIVE"
-
+        state_key = self._live_status_key()
         text, color = STATUS_STYLES[state_key]
         self._status_label.setText(text)
         self._status_label.setStyleSheet(f"color: {color};")
@@ -1566,9 +1715,10 @@ class HushApp(QMainWindow):
         # Status bar
         conn = "Connected" if self._server.extension.connected else "Disconnected"
         model = self._model_name or "none"
+        phone = self._remote_status_text()
         self._statusbar.showMessage(
             f"Extension: {conn}  \u00b7  "
-            f"Frames: {len(self._history)}  \u00b7  Model: {model}"
+            f"Frames: {len(self._history)}  \u00b7  Model: {model}{phone}"
         )
 
     def _update_status_bulk(self):
@@ -1654,6 +1804,8 @@ class HushApp(QMainWindow):
     def closeEvent(self, event):
         self._teardown_live()  # unmutes if muted, removes temp frames
         self._server.stop()
+        if self._remote:
+            self._remote.stop()
         event.accept()
 
 
@@ -1694,7 +1846,12 @@ def main():
     )
     parser.add_argument(
         "--history-size", type=int, default=HISTORY_SIZE, dest="history_size",
-        help=f"Frames in live monitor rolling display (default: {HISTORY_SIZE})",
+        help=f"Frames kept in the live monitor history (default: {HISTORY_SIZE})",
+    )
+    parser.add_argument(
+        "--remote-port", type=int, default=None, dest="remote_port",
+        help="Run the phone remote on this port, overriding Settings; "
+             "0 turns it off (default: use Settings)",
     )
     parser.add_argument(
         "--screenshot-dir", default="screenshots", dest="screenshot_dir",

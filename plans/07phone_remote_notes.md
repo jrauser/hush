@@ -27,3 +27,53 @@
 - **Undo is real.** `unrelabel_frame` deletes the DB row (and any cached features) and moves the JPEG back into the temp dir, so an undone frame ages out like any unlabeled frame.
 - **The intermittent `ResourceWarning` is explained.** `LabelStore` has no `close()`, and `train.py` (twice), `model_browser.py`, `train_dialog.py` and `settings_dialog.py` open their own connections that only get closed when garbage-collected. GC timing decides whether pytest catches one. This predates this feature, so it's recorded in STATUS rather than fixed here.
 - **Tests.** `tests/test_corrections.py` is new (16 tests), and `test_frame_pipeline.py` gained tests for the per-frame records and relabel/undo. The suite went from 174 to 199 tests.
+
+## Phase 3: remote server, page, and Wrong mute (2026-11-21)
+
+- **`remote_server.py`** is a separate FastAPI/uvicorn server on its own daemon thread, listening on `0.0.0.0:<port>`. `HushServer` is untouched and still listens on localhost only.
+  - The GUI thread publishes an immutable `RemoteSnapshot` from `_update_status()`, which already runs after every frame and state change, and after each remote command.
+  - Each POST is validated, then emitted through `SignalBridge.remote_command` and handled on the GUI thread.
+- **Bind failures.** When uvicorn can't bind, it calls `sys.exit(1)`. In a daemon thread that raises `SystemExit`, so `_run` catches it, logs "Phone remote could not start on port N", and the app carries on. I checked this by starting two servers on the same port.
+- **Request validation.**
+  - A bad label gets FastAPI's **422** from the `Literal` type, rather than the 400 the plan said. Unknown frame ids get 400.
+  - Thumbnails are served only for ids in the current snapshot, and get a 404 if the file has since been evicted or moved.
+  - `openapi_url=None` turns off the schema endpoint on the LAN-facing server.
+- **Wrong mute.**
+  - Unmuting reuses the extension's manual-unmute path (`server.unmute()` plus `_pending_user_unmuted`), so the FSM's existing override prevents an immediate re-mute.
+  - An episode is identified by its mute frame's `frame_id` (the file name, which stays the same when relabel moves the file). That's how a second press becomes a no-op.
+  - Undo clears the "already corrected" marker, so the same episode can be fixed again.
+- **Remote commands are ignored outside Live mode,** and when no model is loaded. In those cases the phone shows NOT MONITORING or NO MODEL.
+- **History.** History is now 150 frames (5 min). The desktop grid shows the newest 40 (`LIVE_DISPLAY_SIZE`) through `_live_display_items()`. A frame that scrolls off the desktop grid is deselected, so it can't stay selected where you can't see it.
+- **`FrameResult.frame_id` and `display_label`** are new properties. `display_label` replaces logic that was duplicated in `FrameThumb`.
+- **The setting.** `KEY_REMOTE_PORT` is in the Settings dialog, where 0 shows as "Off", and is read once at launch. `--remote-port` overrides it. The URL appears in the desktop status bar.
+- **The page.**
+  - The page is `remote_page.html`, loaded with `importlib.resources`.
+  - Grid cells are reused across polls by `frame_id`, so the browser doesn't re-request thumbnails every 2 s. Polling stops while the page is hidden.
+  - Labels map to `lbl-mute` / `lbl-content` / …, never `ad`. A test greps class names, ids and `classList` calls for ad-blocker bait.
+- **Shared test doubles.** The fake pipeline moved from `test_frame_pipeline.py` to `tests/fakes.py`, so the new command-handler tests can share it.
+- **Checked by hand.**
+  - I served the real page with synthetic frames at a 375×812 viewport. The layout was right, tapping a frame opened the label bar, and the Ad and Undo taps reached the server as `relabel` and `undo` commands.
+  - That wasn't the full app, the real extension, or a real phone.
+- **Tests.** `tests/test_remote_server.py` and `tests/test_remote_commands.py` are new. The suite went from 199 to 233 tests.
+
+## Phase 3 follow-ups: live on/off and the frame viewer (2026-11-21)
+
+- **The remote is now a checkbox, with a default port.** Settings → Phone remote is a checkbox, then "port" and the port field, which is greyed out while the box is unchecked. It's still off by default, because a fresh install of a public project shouldn't open an unauthenticated control page on the user's LAN without them choosing to.
+  - **It applies immediately.** `HushApp._sync_remote()` compares the wanted port (`remote_port_to_use(cli_port, enabled, port)`) with the running server's port, then stops, starts or moves the server as needed. It runs at launch and after every Settings change.
+  - **The signal is connected once.** `remote_command` is now connected in `__init__`, not on every start, so restarting the server can't connect the same handler twice.
+  - **Restarting on the same port.** `RemoteServer.stop()` joins the thread for up to 2 s (`SHUTDOWN_TIMEOUT_S`). I checked by hand that stopping and immediately restarting on the same port binds fine.
+  - **The uvicorn server is now built in `start()`,** so `stop()` works even before the thread has run.
+- **The status bar reports a failed bind.** `RemoteServer.failed` is set when uvicorn can't bind the port, and the status bar then says "port N unavailable" instead of showing a URL that doesn't work.
+- **Tap-to-view.** Tapping a frame (in the grid or in the last-action strip) opens a full-screen viewer with the large image and big label buttons. The image is fixed to that `frame_id`, so it doesn't move as new frames arrive. Only the caption updates from polls.
+  - If the frame ages out while it's open, the viewer says so and disables the buttons.
+  - Choosing a label closes the viewer only if Hush accepts it. Otherwise the viewer shows a note.
+  - This replaces the old bottom label bar.
+- **Checked by hand** in a 375×812 browser with synthetic frames:
+  - the viewer opens full screen;
+  - a label tap sends `relabel` and closes the viewer;
+  - the aged-out message appears and disables the buttons.
+- **A suspected bug, found while wiring Settings.** Picking a model through Settings → Browse doesn't load it until restart, because the dialog saves the settings before `_apply_settings` compares against them. It's recorded in STATUS and not fixed here.
+- **Tests.**
+  - `tests/test_remote_settings.py` is new, covering sync on/off, port change, CLI precedence, status text and `setting_is_true`.
+  - `tests/test_settings_dialog.py` is new. It's the first dialog test, and it uses Qt's offscreen platform to check that the checkbox enables and disables the port field.
+  - The suite went from 233 to 255 tests.

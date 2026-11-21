@@ -97,6 +97,24 @@ unmuting automatically.
 - Click any thumbnail and press `A/C/N/X` to correct a mistake; corrected
   frames are saved for the next retraining run.
 
+### Phone remote
+
+Fix the monitor's mistakes from your phone without going to the laptop.
+Turn it on in **Settings → Phone remote** (port 5150 unless you change it). It
+starts right away and stays on across launches. The app's status bar shows the
+address to open on your phone, such as `http://your-mac.local:5150`. The phone
+must be on the same Wi-Fi network.
+
+- **Wrong mute**: when Hush muted something it shouldn't have, tap it. Hush
+  unmutes if it's still muted and labels the frames behind that mute as
+  `content`.
+- **Undo** reverses the last thing you did from the phone.
+- Tap any recent frame to see it full screen and relabel it. It stays put while
+  new frames keep arriving behind it.
+
+The remote has no password. Anyone on your network can open it, so only turn
+it on at home. It's off until you turn it on.
+
 ### Improving accuracy over time
 
 Hush gets better the more you correct it. After a session, retrain with
@@ -116,7 +134,8 @@ correction usually gets the model to the point where it rarely makes mistakes.
   --interval SECONDS   Capture interval in seconds (default: 2)
   --mute-delay N       Ad frames before muting (default: 2)
   --unmute-delay N     Content frames before unmuting (default: 3)
-  --history-size N     Frames in live monitor rolling display (default: 40)
+  --history-size N     Frames kept in the live monitor history (default: 150)
+  --remote-port PORT   Run the phone remote on PORT, overriding Settings; 0 = off
 ```
 
 ### Launching from Finder (macOS)
@@ -170,6 +189,9 @@ hush/
 │   ├── v2app.py              Desktop app (PyQt6)
 │   ├── app_icon.py           🤫 app icon rendering
 │   ├── server.py             FastAPI server (HTTP + WebSocket)
+│   ├── remote_server.py      Phone remote server (LAN, opt-in)
+│   ├── remote_page.html      Phone remote page
+│   ├── corrections.py        Finds the frames behind a wrong mute
 │   ├── frame_pipeline.py     Frame classification pipeline
 │   ├── train.py              Feature extraction + classifier training
 │   ├── train_dialog.py       In-app training UI
@@ -192,6 +214,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-199 tests covering: server endpoints, WebSocket protocol, resilience/backoff,
+255 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, and database operations.

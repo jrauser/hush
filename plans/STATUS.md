@@ -4,7 +4,7 @@
 
 Shipped through feature 06. The working system is the v2 Chrome extension + PyQt6 desktop app, with in-app training, a model browser, score sort for finding labeling errors, and a double-clickable `Hush.app` launcher on macOS. See `README.md` for how to use it.
 
-Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model with the same feature extractor now swaps only the classifier, so the mute state, history and temp frames survive a mid-game model change. Phase 1 is merged to `main`. Phase 2 (correction logic, on the `phone-remote` branch) is done: `corrections.py`, plus relabel/undo records in the pipeline, with no UI yet. Phases 3–4 (the remote server and page, missed ad and retrain) haven't started.
+Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model with the same feature extractor now swaps only the classifier, so the mute state, history and temp frames survive a mid-game model change. Phase 1 is merged to `main`. Phases 2–3 are done on the `phone-remote` branch: the correction logic, plus an opt-in phone page with Wrong mute, Undo, tap-to-relabel and Pause. Phase 4 (missed ad and retrain) hasn't started.
 
 ## Feature index
 
@@ -29,6 +29,7 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - `src/hush/server.py`: `HushServer`, FastAPI on `127.0.0.1:9099` (`POST /frame`, `/ws`).
 - `src/hush/frame_pipeline.py`: classifies a frame with CLIP features + GBM, then feeds the mute FSM. Also relabels live frames and undoes those relabels (`relabel_frames`, `undo_correction`).
 - `src/hush/corrections.py`: pure logic for correcting the monitor. Finds the frames behind the last mute, and guesses where a missed ad started.
+- `src/hush/remote_server.py`, `remote_page.html`: the phone remote, a separate opt-in FastAPI server on the LAN. Turn it on with Settings → Phone remote (off by default; default port 5150; takes effect immediately) or `--remote-port`.
 - `src/hush/mute_fsm.py`: the mute state machine (pure logic).
 - `src/hush/train.py`, `train_dialog.py`, `model_browser.py`: training and model management.
 - `src/hush/label_store.py`: SQLite layer over `hush.db` (frames, labels, cached features, training runs, settings).
@@ -42,8 +43,13 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - **Muting:** a streak-based FSM. It mutes after `mute_delay` (2) consecutive `ad` frames and unmutes after `unmute_delay` (3) consecutive `content` frames; `neither` resets both streaks. A manual unmute suspends auto-muting until a content run; a manual mute holds until you unmute.
 - **Frame storage in Monitor mode:** frames live in a temp dir while in the rolling history and are deleted when they age out. Only frames you relabel are moved to `screenshots/` and written to the DB.
 - **Process model:** one process. The Qt main (GUI) thread owns all app state. `HushServer` runs uvicorn on a background thread with its own asyncio loop. The server hands frames to the GUI thread through Qt signals (`SignalBridge`), and the GUI sends commands back with `asyncio.run_coroutine_threadsafe`.
-- **Network exposure:** the server binds to `127.0.0.1` only, so nothing off the machine can post frames or drive the extension.
+- **Network exposure:** `HushServer` binds to `127.0.0.1` only, so nothing off the machine can post frames or drive the extension. The phone remote is a separate server, off by default. When on, it listens on the LAN with no authentication, and it can only relabel, undo and pause, never send frames or drive the extension directly.
 
 ## Open items
 
+- **Choosing a model in Settings doesn't load it until restart (suspected, not checked in the app).** `SettingsDialog._on_accept` saves the settings before emitting `settings_changed`. So `HushApp._apply_settings` compares the new model with the value that was just saved, always finds them equal, and never loads the model. The Models button is unaffected.
+- **Finish verifying Phase 3 before merging `phone-remote`.** Already confirmed in the real app: the phone page and the tap-to-view frame viewer, and the Settings checkbox with its port field. Still to check:
+  - When Hush mutes wrongly, tap **Wrong mute**. The tab should unmute, and the frames should show as content on both the phone and the desktop. Then Undo should revert them. This is waiting on a real incorrect mute.
+  - Pause/Resume from the phone, and turning the remote off in Settings.
+  - Desktop live relabeling still works: select frames and press A/C/N/X.
 - **SQLite connections are never closed explicitly.** `LabelStore` has no `close()`. `train.py`, `model_browser.py`, `train_dialog.py` and `settings_dialog.py` each open their own connection and rely on garbage collection to close it. That causes an intermittent `ResourceWarning` in the test suite.
