@@ -10,3 +10,4 @@
   - `tests/test_model_install.py`: the swap-or-rebuild decision and teardown. It calls the `HushApp` methods on a `SimpleNamespace` stand-in, so no `QApplication` is needed.
   - The suite went from 161 to 174 tests.
 - **Unexplained warning.** One full test run showed an intermittent `ResourceWarning` ("Enable tracemalloc…"). It didn't come back in the next three runs, two with this change and one without, so I didn't chase it further.
+- **Verified in the real app (2026-11-21).** I swapped to another CLIP model while Hush was muted during a live stream. There was no freeze, the tab stayed muted, and Hush unmuted on its own when content returned. Merged to `main`.

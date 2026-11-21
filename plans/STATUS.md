@@ -45,4 +45,4 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 
 ## Open items
 
-- **Verify Phase 1 in the real app before merging `phone-remote`.** Start monitoring a stream and wait for Hush to mute. While it's still muted, pick a different model with the same extractor in the model browser. Expect: no freeze, the tab stays muted, and Hush unmutes on its own when content returns.
+None.
