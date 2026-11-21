@@ -1,6 +1,6 @@
 # Phone Remote — Plan
 
-**Status:** IN PROGRESS. Phase 1 complete.
+**Status:** IN PROGRESS. Phases 1–2 complete.
 
 ---
 

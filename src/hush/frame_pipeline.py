@@ -12,7 +12,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Sequence
 
 import joblib
 import numpy as np
@@ -45,6 +45,18 @@ class FrameResult:
     fsm_action: Optional[str]     # 'mute', 'unmute', or None
     relabeled: bool = False
     user_label: Optional[str] = None
+    muted: bool = False           # FSM mute state after this frame
+    features: Optional[np.ndarray] = None  # extractor output, shape [D]
+
+
+@dataclass(frozen=True)
+class CorrectionRecord:
+    """One relabel action on live frames, with what's needed to undo it."""
+    label: str
+    frames: tuple[FrameResult, ...]
+    # Each frame's label before the action; None means it was unlabeled
+    # (still a temp file with no DB row).
+    previous_labels: tuple[Optional[str], ...]
 
 
 def build_extractor(extractor_name: str, device):
@@ -237,7 +249,32 @@ class FramePipeline:
             probs=probs3.tolist(),
             uncertain=uncertain,
             fsm_action=action,
+            muted=self.fsm.muted,
+            features=feat[0],
         )
+
+    def relabel_frames(self, results: Sequence[FrameResult], label: str) -> CorrectionRecord:
+        """Label live frames, persisting any that were still temp files.
+
+        Returns a record that undo_correction() can reverse.
+        """
+        previous = tuple(r.user_label if r.relabeled else None for r in results)
+        for result in results:
+            if result.relabeled:
+                self.store.set_label(result.path, label)
+                result.user_label = label
+            else:
+                self.relabel_frame(result, label)
+        return CorrectionRecord(label, tuple(results), previous)
+
+    def undo_correction(self, record: CorrectionRecord):
+        """Restore every frame in the record to its state before the action."""
+        for result, previous in zip(record.frames, record.previous_labels):
+            if previous is None:
+                self.unrelabel_frame(result)
+            else:
+                self.store.set_label(result.path, previous)
+                result.user_label = previous
 
     def relabel_frame(self, result: FrameResult, label: str):
         """Move a frame to permanent storage and record in DB."""
@@ -254,6 +291,23 @@ class FramePipeline:
 
         self.store.add_screenshot(dest, result.captured_at, source="monitor")
         self.store.set_label(dest, label)
+
+    def unrelabel_frame(self, result: FrameResult):
+        """Reverse relabel_frame(): drop the DB row and return the file to temp.
+
+        Back in the temp dir, the frame ages out of history and is deleted
+        like any other unlabeled frame.
+        """
+        if not result.relabeled:
+            return
+
+        self.store.delete_screenshots([result.path])
+        dest = os.path.join(self._temp_dir, os.path.basename(result.path))
+        shutil.move(result.path, dest)
+
+        result.path = dest
+        result.relabeled = False
+        result.user_label = None
 
     def delete_temp_file(self, result: FrameResult):
         """Delete a temp frame file (called when it ages out of history)."""

@@ -161,6 +161,97 @@ class TestFrameStorage:
         assert result.path == first_path
 
 
+class TestFrameRecords:
+    def test_records_mute_state_after_frame(self):
+        pipeline = _make_fake_pipeline(ad_prob=0.95, content_prob=0.03,
+                                       neither_prob=0.02, mute_delay=2)
+        first = pipeline.process_frame(_make_jpeg_bytes())
+        second = pipeline.process_frame(_make_jpeg_bytes())
+        assert first.muted is False
+        assert second.muted is True
+
+    def test_keeps_feature_vector(self):
+        pipeline = _make_fake_pipeline()
+        pipeline._extract.return_value = np.arange(6, dtype=float).reshape(1, 6)
+        result = pipeline.process_frame(_make_jpeg_bytes())
+        np.testing.assert_array_equal(result.features, np.arange(6))
+
+
+class TestRelabelAndUndo:
+    def test_relabel_frames_persists_temp_frames(self):
+        pipeline = _make_fake_pipeline()
+        frames = [pipeline.process_frame(_make_jpeg_bytes()) for _ in range(3)]
+
+        record = pipeline.relabel_frames(frames, "content")
+
+        assert record.previous_labels == (None, None, None)
+        for frame in frames:
+            assert frame.relabeled and frame.user_label == "content"
+            assert pipeline.store.get_by_filename(frame.path)["label"] == "content"
+
+    def test_relabel_frames_updates_already_labeled(self):
+        pipeline = _make_fake_pipeline()
+        frame = pipeline.process_frame(_make_jpeg_bytes())
+        pipeline.relabel_frames([frame], "ad")
+
+        record = pipeline.relabel_frames([frame], "content")
+
+        assert record.previous_labels == ("ad",)
+        assert frame.user_label == "content"
+        assert pipeline.store.get_by_filename(frame.path)["label"] == "content"
+
+    def test_undo_returns_new_labels_to_temp(self):
+        pipeline = _make_fake_pipeline()
+        frame = pipeline.process_frame(_make_jpeg_bytes())
+        record = pipeline.relabel_frames([frame], "content")
+        saved_path = frame.path
+
+        pipeline.undo_correction(record)
+
+        assert not frame.relabeled
+        assert frame.user_label is None
+        assert frame.path.startswith(pipeline._temp_dir)
+        assert os.path.isfile(frame.path)
+        assert not os.path.exists(saved_path)
+        assert pipeline.store.get_by_filename(saved_path) is None
+
+    def test_undone_frame_ages_out_normally(self):
+        pipeline = _make_fake_pipeline()
+        frame = pipeline.process_frame(_make_jpeg_bytes())
+        pipeline.undo_correction(pipeline.relabel_frames([frame], "ad"))
+        pipeline.delete_temp_file(frame)
+        assert not os.path.exists(frame.path)
+
+    def test_undo_restores_previous_label(self):
+        pipeline = _make_fake_pipeline()
+        frame = pipeline.process_frame(_make_jpeg_bytes())
+        pipeline.relabel_frames([frame], "ad")
+        record = pipeline.relabel_frames([frame], "content")
+
+        pipeline.undo_correction(record)
+
+        assert frame.relabeled and frame.user_label == "ad"
+        assert pipeline.store.get_by_filename(frame.path)["label"] == "ad"
+
+    def test_undo_mixed_record(self):
+        pipeline = _make_fake_pipeline()
+        old, new = (pipeline.process_frame(_make_jpeg_bytes()) for _ in range(2))
+        pipeline.relabel_frames([old], "neither")
+        record = pipeline.relabel_frames([old, new], "content")
+
+        pipeline.undo_correction(record)
+
+        assert old.user_label == "neither"
+        assert not new.relabeled
+
+    def test_unrelabel_unlabeled_frame_is_noop(self):
+        pipeline = _make_fake_pipeline()
+        frame = pipeline.process_frame(_make_jpeg_bytes())
+        path = frame.path
+        pipeline.unrelabel_frame(frame)
+        assert frame.path == path and os.path.isfile(path)
+
+
 def _make_bundle(probs, extractor="clip"):
     """A model bundle whose classifier always returns `probs`."""
     clf = MagicMock()

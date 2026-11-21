@@ -4,7 +4,7 @@
 
 Shipped through feature 06. The working system is the v2 Chrome extension + PyQt6 desktop app, with in-app training, a model browser, score sort for finding labeling errors, and a double-clickable `Hush.app` launcher on macOS. See `README.md` for how to use it.
 
-Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model with the same feature extractor now swaps only the classifier, so the mute state, history and temp frames survive a mid-game model change. Phases 2–4 (correction logic, the remote server and page, missed ad and retrain) haven't started.
+Feature 07, the phone remote, is in progress. Phase 1 is done: choosing a model with the same feature extractor now swaps only the classifier, so the mute state, history and temp frames survive a mid-game model change. Phase 1 is merged to `main`. Phase 2 (correction logic, on the `phone-remote` branch) is done: `corrections.py`, plus relabel/undo records in the pipeline, with no UI yet. Phases 3–4 (the remote server and page, missed ad and retrain) haven't started.
 
 ## Feature index
 
@@ -27,7 +27,8 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - `extension/`: Chrome extension. `offscreen.js` captures frames from the enabled tab and POSTs them; `background.js` holds the WebSocket and mutes/unmutes the tab.
 - `src/hush/v2app.py`: the desktop app (`python -m hush.v2app`). Has two modes: Training Data (bulk capture and labeling) and Monitor (live).
 - `src/hush/server.py`: `HushServer`, FastAPI on `127.0.0.1:9099` (`POST /frame`, `/ws`).
-- `src/hush/frame_pipeline.py`: classifies a frame with CLIP features + GBM, then feeds the mute FSM.
+- `src/hush/frame_pipeline.py`: classifies a frame with CLIP features + GBM, then feeds the mute FSM. Also relabels live frames and undoes those relabels (`relabel_frames`, `undo_correction`).
+- `src/hush/corrections.py`: pure logic for correcting the monitor. Finds the frames behind the last mute, and guesses where a missed ad started.
 - `src/hush/mute_fsm.py`: the mute state machine (pure logic).
 - `src/hush/train.py`, `train_dialog.py`, `model_browser.py`: training and model management.
 - `src/hush/label_store.py`: SQLite layer over `hush.db` (frames, labels, cached features, training runs, settings).
@@ -45,4 +46,4 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 
 ## Open items
 
-None.
+- **SQLite connections are never closed explicitly.** `LabelStore` has no `close()`. `train.py`, `model_browser.py`, `train_dialog.py` and `settings_dialog.py` each open their own connection and rely on garbage collection to close it. That causes an intermittent `ResourceWarning` in the test suite.

@@ -1357,16 +1357,9 @@ class HushApp(QMainWindow):
         if not self._pipeline:
             return
         selected = set(self._sel.selected)
-        for result in self._history:
-            if result.path not in selected:
-                continue
-            if not result.relabeled:
-                # First label: move from temp dir to screenshots/ and insert DB record.
-                self._pipeline.relabel_frame(result, label)
-            else:
-                # Re-label: file is already in screenshots/, just update DB and state.
-                self._store.set_label(result.path, label)
-                result.user_label = label
+        self._pipeline.relabel_frames(
+            [r for r in self._history if r.path in selected], label
+        )
         self._sel.clear()
         self._render_grid()
 
@@ -1475,11 +1468,7 @@ class HushApp(QMainWindow):
 
         if self._mode == MODE_LIVE:
             if self._pipeline:
-                if not item.relabeled:
-                    self._pipeline.relabel_frame(item, label)
-                else:
-                    self._store.set_label(item.path, label)
-                    item.user_label = label
+                self._pipeline.relabel_frames([item], label)
         else:
             old_label = next(
                 (r["label"] for r in self._bulk_all_rows if r["filename"] == item.path),
