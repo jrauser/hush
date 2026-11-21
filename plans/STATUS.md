@@ -12,7 +12,7 @@ Shipped: features 01–07 and 09. The working system is the v2 Chrome extension 
 
 See `README.md` for how to use it.
 
-Feature 08 (the same corrections in the desktop's Monitor mode) is paused after Phase 2 on the `desktop-corrections` branch. Next: merge `main` into it, so it has the sandbox, then verify Phases 1–2 with the sandbox and build Phase 3.
+Feature 08 (the same corrections in the desktop's Monitor mode, plus a live grid that holds still while frames are selected) is in progress on the `desktop-corrections` branch. Phase 1 is done: the live grid holds still while frames are selected, the selection survives relabeling, and Ctrl+Z undoes corrections in Monitor mode. Phases 2–3 (the controls bar and shortcuts, then bracketing in the grid) haven't started.
 
 ## Feature index
 
@@ -25,7 +25,7 @@ Feature 08 (the same corrections in the desktop's Monitor mode) is paused after 
 | 05 | Fish for labeling errors: score sort (v2.2) | — | `05label_errors_plan.md` | `05label_errors_notes.md` |
 | 06 | `Hush.app` macOS launcher | — | — | `06macos_app_notes.md` |
 | 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | `07phone_remote_notes.md` |
-| 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` | `08desktop_corrections_plan.md` | — |
+| 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` | `08desktop_corrections_plan.md` | `08desktop_corrections_notes.md` |
 | 09 | Sandbox: synthetic frames and throwaway storage for testing the UI | `09sandbox_sketch.md` | `09sandbox_plan.md` | `09sandbox_notes.md` |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
@@ -38,6 +38,7 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - `src/hush/v2app.py`: the desktop app (`python -m hush.v2app`). Has two modes: Training Data (bulk capture and labeling) and Monitor (live).
 - `src/hush/server.py`: `HushServer`, FastAPI on `127.0.0.1:9099` (`POST /frame`, `/ws`).
 - `src/hush/frame_pipeline.py`: classifies a frame with CLIP features + GBM, then feeds the mute FSM. Also relabels live frames and undoes those relabels (`relabel_frames`, `undo_correction`).
+- `src/hush/live_display.py`: which frames the desktop's live grid shows, and holding them still while frames are selected.
 - `src/hush/corrections.py`: pure logic for correcting the monitor. Finds the frames behind the last mute, and guesses where a missed ad started.
 - `src/hush/remote_server.py`, `remote_page.html`: the phone remote, a separate opt-in FastAPI server on the LAN. Turn it on with Settings → Phone remote (off by default; default port 5150; takes effect immediately) or `--remote-port`.
 - `src/hush/mute_fsm.py`: the mute state machine (pure logic).

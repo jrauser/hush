@@ -95,7 +95,12 @@ unmuting automatically.
 - Red border = ad (muted)
 - Orange border = uncertain — the model isn't confident
 - Click any thumbnail and press `A/C/N/X` to correct a mistake; corrected
-  frames are saved for the next retraining run.
+  frames are saved for the next retraining run. Shift-click selects a range.
+- While anything is selected, the grid holds still so frames don't move out
+  from under you. Monitoring and muting carry on, and a bar shows how many
+  new frames have arrived. Press `Esc` to clear the selection and catch up.
+- Frames stay selected after you label them, so you can check the result.
+  `Ctrl+Z` undoes the last correction.
 
 ### Phone remote
 
@@ -241,6 +246,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-344 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+361 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

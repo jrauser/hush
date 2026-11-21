@@ -1,6 +1,6 @@
 # Desktop Corrections — Plan
 
-**Status:** APPROVED, not started
+**Status:** IN PROGRESS. Phase 1 complete.
 
 ---
 

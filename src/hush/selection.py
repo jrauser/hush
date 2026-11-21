@@ -2,8 +2,11 @@
 
 Handles click, shift-click range, select-all, and clear. Used by both
 Live Monitoring and Bulk Capture modes in the desktop app. Pure logic —
-no GUI imports, no side effects.
+no GUI imports. An optional callback reports every change, so the app can
+react (e.g. freeze the live grid while anything is selected).
 """
+
+from typing import Callable, Optional
 
 
 class SelectionManager:
@@ -14,9 +17,14 @@ class SelectionManager:
     never holds a reference to that list — pass it on each call.
     """
 
-    def __init__(self):
+    def __init__(self, on_change: Optional[Callable[[], None]] = None):
         self._selected: set[str] = set()
         self._last_clicked_idx: int | None = None
+        self._on_change = on_change
+
+    def _changed(self):
+        if self._on_change:
+            self._on_change()
 
     @property
     def selected(self) -> set[str]:
@@ -53,19 +61,33 @@ class SelectionManager:
                 self._selected.add(key)
 
         self._last_clicked_idx = idx
+        self._changed()
 
     def select_all(self, visible_keys: list[str]):
         """Select every item in the visible set."""
         self._selected.update(visible_keys)
+        self._changed()
 
     def deselect(self, key: str):
         """Remove a single key from the selection (no-op if not selected)."""
-        self._selected.discard(key)
+        if key in self._selected:
+            self._selected.discard(key)
+            self._changed()
 
     def clear(self):
         """Deselect everything and reset last-clicked index."""
+        had_selection = bool(self._selected)
         self._selected.clear()
         self._last_clicked_idx = None
+        if had_selection:
+            self._changed()
+
+    def retain(self, keys):
+        """Drop any selected key not in `keys` (e.g. items a filter now hides)."""
+        kept = self._selected.intersection(keys)
+        if kept != self._selected:
+            self._selected = kept
+            self._changed()
 
     def count(self) -> int:
         return len(self._selected)

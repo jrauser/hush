@@ -132,3 +132,24 @@ class TestLastClickedIdx:
         sel.click(2, KEYS)
         sel.clear()
         assert sel.last_clicked_idx is None
+
+
+class TestRetainAndChanges:
+    def test_retain_drops_hidden_keys(self):
+        sel = SelectionManager()
+        sel.select_all(["a", "b", "c"])
+        sel.retain(["b", "c", "d"])
+        assert sel.selected == {"b", "c"}
+
+    def test_on_change_fires_for_real_changes_only(self):
+        calls = []
+        sel = SelectionManager(on_change=lambda: calls.append(1))
+        sel.clear()                 # nothing selected: no change
+        sel.deselect("x")           # not selected: no change
+        sel.click(0, ["a", "b"])    # change
+        sel.retain(["a", "b"])      # nothing dropped: no change
+        sel.retain(["b"])           # change
+        sel.clear()                 # nothing left selected: no change
+        sel.select_all(["a"])       # change
+        sel.clear()                 # change
+        assert len(calls) == 4

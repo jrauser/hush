@@ -1,0 +1,65 @@
+"""Which frames the desktop's live grid shows, and holding them still.
+
+The live grid normally shows the newest frames, so it shifts every time a
+frame arrives. While the user is selecting frames that makes clicking a
+moving target, so the display can be frozen: it keeps showing the frames
+that were visible at that moment while monitoring carries on underneath.
+
+No Qt here; HushApp decides when to freeze and thaw.
+"""
+
+from typing import Optional, Sequence
+
+from hush.frame_pipeline import FrameResult
+
+
+class LiveDisplay:
+    def __init__(self, size: int):
+        self._size = size
+        self._frozen: Optional[tuple[FrameResult, ...]] = None
+        self._frame_count_at_freeze = 0
+
+    @property
+    def frozen(self) -> bool:
+        return self._frozen is not None
+
+    @property
+    def frame_count_at_freeze(self) -> int:
+        """The app's running frame count when the display froze (drives grid layout)."""
+        return self._frame_count_at_freeze
+
+    def visible(self, history: Sequence[FrameResult]) -> list[FrameResult]:
+        """Frames to draw, newest first."""
+        if self._frozen is not None:
+            return list(self._frozen)
+        return self._newest(history)
+
+    def freeze(self, history: Sequence[FrameResult], frame_count: int):
+        """Hold the currently visible frames. No-op if already frozen."""
+        if self._frozen is None:
+            self._frozen = tuple(self._newest(history))
+            self._frame_count_at_freeze = frame_count
+
+    def thaw(self):
+        self._frozen = None
+
+    def new_since_freeze(self, history: Sequence[FrameResult]) -> int:
+        """Frames that arrived after the display froze (0 when not frozen)."""
+        if self._frozen is None:
+            return 0
+        if not self._frozen:
+            return len(history)
+        newest_shown = self._frozen[0]
+        count = 0
+        for frame in reversed(history):
+            if frame is newest_shown:
+                return count
+            count += 1
+        return count
+
+    def must_thaw_before_evicting(self, frame: FrameResult) -> bool:
+        """True if `frame` is on the frozen display; it can't be shown once it's gone."""
+        return self._frozen is not None and any(f is frame for f in self._frozen)
+
+    def _newest(self, history: Sequence[FrameResult]) -> list[FrameResult]:
+        return list(reversed(history))[:self._size]

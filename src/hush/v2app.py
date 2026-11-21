@@ -43,6 +43,7 @@ from hush.app_icon import app_icon
 from hush.corrections import MissedAdRange, last_mute_episode
 from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult, load_model
 from hush.label_store import LabelStore, read_setting
+from hush.live_display import LiveDisplay
 from hush.selection import SelectionManager
 from hush.remote_server import (
     CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
@@ -243,7 +244,7 @@ class ZoomWindow(QDialog):
 
     relabeled = pyqtSignal(int, str)    # (index_in_items, label)
     deleted = pyqtSignal(int)           # index_in_items
-    navigated = pyqtSignal(str)         # path of the currently displayed frame
+    navigated = pyqtSignal(object)      # FrameResult currently displayed
     undo_requested = pyqtSignal()
 
     def __init__(self, items: list[FrameResult], start_idx: int, parent=None):
@@ -292,7 +293,7 @@ class ZoomWindow(QDialog):
         fname = os.path.basename(item.path)
         self._info_label.setText(f"{fname}  [{label}]")
         self.setWindowTitle(f"{fname}  [{label}]")
-        self.navigated.emit(item.path)
+        self.navigated.emit(item)
 
     def keyPressEvent(self, event):
         key = event.text().lower()
@@ -345,11 +346,12 @@ class HushApp(QMainWindow):
         self._mode = MODE_LIVE
 
         # Selection manager (shared between modes)
-        self._sel = SelectionManager()
+        self._sel = SelectionManager(on_change=self._on_selection_changed)
 
         # ── Live mode state ──────────────────────────────────────────────
         self._history: deque[FrameResult] = deque(maxlen=args.history_size)
         self._live_frame_count: int = 0  # never capped; drives placeholder phase
+        self._live_display = LiveDisplay(LIVE_DISPLAY_SIZE)
         self._pipeline: Optional[FramePipeline] = None
         self._model_name: str = ""
         self._pending_user_unmuted = False
@@ -589,6 +591,19 @@ class HushApp(QMainWindow):
         self._bulk_controls.setVisible(False)
         main_layout.addWidget(self._bulk_controls)
 
+        # ── Live controls bar (Monitor mode; shown while the display is paused)
+        self._live_controls = QWidget()
+        self._live_controls.setStyleSheet("background: #d5d8dc;")
+        lc_layout = QHBoxLayout(self._live_controls)
+        lc_layout.setContentsMargins(12, 6, 12, 6)
+        self._paused_label = QLabel()
+        self._paused_label.setFont(QFont("Helvetica", 13, QFont.Weight.Bold))
+        self._paused_label.setStyleSheet("color: #c0392b;")
+        lc_layout.addWidget(self._paused_label)
+        lc_layout.addStretch(1)
+        self._live_controls.setVisible(False)
+        main_layout.addWidget(self._live_controls)
+
         # ── Thumbnail grid ───────────────────────────────────────────────
         self._scroll_area = QScrollArea()
         self._scroll_area.setStyleSheet(
@@ -774,6 +789,7 @@ class HushApp(QMainWindow):
             self._pipeline.cleanup()
             self._pipeline = None
         self._history.clear()
+        self._sel.clear()
         self._pending_user_unmuted = False
         self._pending_user_muted = False
         self._last_correction = None
@@ -975,13 +991,12 @@ class HushApp(QMainWindow):
         # Evict oldest frame if needed
         if len(self._history) == self._history.maxlen:
             old = self._history[0]
-            self._sel.deselect(old.path)
+            if self._live_display.must_thaw_before_evicting(old):
+                logger.info("Display paused too long: a shown frame is aging out; "
+                            "clearing the selection and resuming")
+                self._sel.clear()  # thaws the display
+            self._sel.deselect(old.frame_id)
             self._pipeline.delete_temp_file(old)
-
-        # The desktop grid shows only the newest frames; one is about to
-        # scroll off it, so it can't stay invisibly selected.
-        if len(self._history) >= LIVE_DISPLAY_SIZE:
-            self._sel.deselect(self._history[-LIVE_DISPLAY_SIZE].path)
 
         self._history.append(result)
         self._live_frame_count += 1
@@ -1154,13 +1169,40 @@ class HushApp(QMainWindow):
     # ── Helpers for visible items ─────────────────────────────────────────────
 
     def _live_display_items(self) -> list[FrameResult]:
-        """Newest-first frames for the desktop grid (a window onto the history)."""
-        return list(reversed(self._history))[:LIVE_DISPLAY_SIZE]
+        """Newest-first frames for the desktop grid (frozen while selecting)."""
+        return self._live_display.visible(self._history)
+
+    def _sel_key(self, result: FrameResult) -> str:
+        """Selection key for a frame.
+
+        Live frames are keyed by frame id because their first relabel moves
+        the file; Training Data frames never move, and their path is the DB key.
+        """
+        return result.frame_id if self._mode == MODE_LIVE else result.path
+
+    def _on_selection_changed(self):
+        """Hold the live grid still while anything is selected."""
+        if self._mode == MODE_LIVE and self._sel.count() > 0:
+            self._live_display.freeze(self._history, self._live_frame_count)
+        elif self._live_display.frozen:
+            self._live_display.thaw()
+            self._prev_n_placeholders = -1  # redraw cleanly, without a slide
+        self._update_display_paused_notice()
+
+    def _update_display_paused_notice(self):
+        frozen = self._mode == MODE_LIVE and self._live_display.frozen
+        self._live_controls.setVisible(frozen)
+        if frozen:
+            n_new = self._live_display.new_since_freeze(self._history)
+            self._paused_label.setText(
+                f"Display paused \u00b7 {n_new} new frame{'' if n_new == 1 else 's'}"
+                f" \u00b7 Esc to resume"
+            )
 
     def _visible_keys(self) -> list[str]:
-        """Return ordered list of paths for currently visible items."""
+        """Return ordered list of selection keys for currently visible items."""
         if self._mode == MODE_LIVE:
-            return [r.path for r in self._live_display_items()]
+            return [r.frame_id for r in self._live_display_items()]
         elif self._bulk_capturing:
             return [r.path for r in reversed(self._bulk_capture_items)]
         else:
@@ -1246,10 +1288,15 @@ class HushApp(QMainWindow):
 
         items = self._visible_items()
         n = len(items)
+        frozen = self._live_display.frozen
+        # A frozen display keeps the layout it had when it froze, so no frame
+        # moves while the user is selecting.
+        frame_count = (self._live_display.frame_count_at_freeze if frozen
+                       else self._live_frame_count)
         if n == 0:
             n_placeholders = n_cols
         else:
-            phase = self._live_frame_count % n_cols
+            phase = frame_count % n_cols
             n_placeholders = (n_cols - phase) % n_cols
         total_cells = n + n_placeholders
 
@@ -1258,7 +1305,8 @@ class HushApp(QMainWindow):
         # _prev_n_placeholders starts at -1 (sentinel) so the first render
         # never triggers a slide.
         slide_down = (
-            self._prev_n_placeholders == 0
+            not frozen
+            and self._prev_n_placeholders == 0
             and n_placeholders > 0
             and n > 1
         )
@@ -1282,7 +1330,7 @@ class HushApp(QMainWindow):
                 result = items[item_idx]
                 widget = FrameThumb(
                     result, idx=item_idx,
-                    selected=self._sel.is_selected(result.path),
+                    selected=self._sel.is_selected(self._sel_key(result)),
                     parent=self._grid_surface,
                 )
                 widget.clicked.connect(self._on_thumb_clicked)
@@ -1353,7 +1401,7 @@ class HushApp(QMainWindow):
                 result = items[item_idx]
                 widget = FrameThumb(
                     result, idx=item_idx,
-                    selected=self._sel.is_selected(result.path),
+                    selected=self._sel.is_selected(self._sel_key(result)),
                     parent=self._grid_surface,
                 )
                 widget.clicked.connect(self._on_thumb_clicked)
@@ -1405,7 +1453,7 @@ class HushApp(QMainWindow):
 
             widget = FrameThumb(
                 result, idx=i,
-                selected=self._sel.is_selected(result.path),
+                selected=self._sel.is_selected(self._sel_key(result)),
                 parent=self._grid_surface,
             )
             widget.clicked.connect(self._on_thumb_clicked)
@@ -1444,12 +1492,11 @@ class HushApp(QMainWindow):
         """Relabel selected frames in Live mode — save to screenshots/ and DB."""
         if not self._pipeline:
             return
-        selected = set(self._sel.selected)
-        self._pipeline.relabel_frames(
-            [r for r in self._history if r.path in selected], label
-        )
-        self._sel.clear()
+        selected = self._sel.selected
+        frames = [r for r in self._history if r.frame_id in selected]
+        self._last_correction = self._pipeline.relabel_frames(frames, label)
         self._render_grid()
+        self._update_status()
 
     def _relabel_selected_bulk(self, label: str):
         """Relabel selected frames in Bulk mode — update DB labels."""
@@ -1478,8 +1525,11 @@ class HushApp(QMainWindow):
                 item.user_label = label
                 item.relabeled = True  # gates border-color in FrameThumb
 
-        self._sel.clear()
-        self._apply_bulk_filter()
+        # Keep the selection, minus anything the filter now hides: the next
+        # keypress must never relabel frames that aren't on screen.
+        self._apply_bulk_filter(clear_selection=False)
+        self._sel.retain(self._visible_keys())
+        self._render_grid()
 
     def _delete_selected(self):
         """Delete selected frames in Bulk mode — remove from disk and DB."""
@@ -1500,8 +1550,15 @@ class HushApp(QMainWindow):
         self._apply_bulk_filter()
 
     def _undo(self):
-        """Undo last bulk label action."""
-        if self._mode != MODE_BULK or not self._undo_stack:
+        """Undo the last label action: the last correction in Monitor mode,
+        the last bulk relabel in Training Data mode."""
+        if self._mode == MODE_LIVE:
+            if self._pipeline:
+                self._remote_undo()
+                self._render_grid()
+                self._update_status()
+            return
+        if not self._undo_stack:
             return
 
         filenames, old_labels = self._undo_stack.pop()
@@ -1538,11 +1595,12 @@ class HushApp(QMainWindow):
         zoom.undo_requested.connect(self._undo)
         zoom.exec()
 
-    def _on_zoom_navigate(self, path: str):
+    def _on_zoom_navigate(self, result: FrameResult):
         """Sync background grid selection to the frame currently shown in zoom."""
         keys = self._visible_keys()
-        if path in keys:
-            idx = keys.index(path)
+        key = self._sel_key(result)
+        if key in keys:
+            idx = keys.index(key)
             self._sel.clear()
             self._sel.click(idx, keys)
         else:
@@ -1858,6 +1916,7 @@ class HushApp(QMainWindow):
         return "LIVE"
 
     def _update_status_live(self):
+        self._update_display_paused_notice()
         state_key = self._live_status_key()
         text, color = STATUS_STYLES[state_key]
         self._status_label.setText(text)

@@ -8,6 +8,7 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from hush.selection import SelectionManager
 from hush.v2app import HushApp
 
 MODEL_PATH = "models/new.joblib"
@@ -30,6 +31,7 @@ def _fake_app(pipeline=None, history=()):
         _pending_user_muted=True,
         _missed_ad_muted=False,
         _sandbox_controls=None,
+        _sel=SelectionManager(),
         args=SimpleNamespace(screenshot_dir="shots", mute_delay=2, unmute_delay=3),
     )
     app._teardown_live = lambda: HushApp._teardown_live(app)
@@ -100,3 +102,10 @@ def test_teardown_unmutes_a_missed_ad_mute_the_fsm_hasnt_seen():
     app._missed_ad_muted = True
     HushApp._teardown_live(app)
     app._server.unmute.assert_called_once()
+
+
+def test_teardown_clears_the_selection():
+    app = _fake_app(_fake_pipeline(), history=["a"])
+    app._sel.select_all(["a"])
+    HushApp._teardown_live(app)
+    assert app._sel.count() == 0
