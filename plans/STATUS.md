@@ -11,7 +11,7 @@ Shipped through feature 07. The working system is the v2 Chrome extension + PyQt
 
 See `README.md` for how to use it.
 
-Next is feature 08: the same corrections in the desktop's Monitor mode. Its sketch is a draft waiting for review, and there's no plan yet.
+Next is feature 08: the same corrections in the desktop's Monitor mode, plus a live grid that holds still while frames are selected. Its sketch and plan are written and approved, but implementation hasn't started.
 
 ## Feature index
 
@@ -24,7 +24,7 @@ Next is feature 08: the same corrections in the desktop's Monitor mode. Its sket
 | 05 | Fish for labeling errors: score sort (v2.2) | — | `05label_errors_plan.md` | `05label_errors_notes.md` |
 | 06 | `Hush.app` macOS launcher | — | — | `06macos_app_notes.md` |
 | 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | `07phone_remote_notes.md` |
-| 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` (draft) | — | — |
+| 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` | `08desktop_corrections_plan.md` | — |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 
