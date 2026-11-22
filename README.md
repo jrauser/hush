@@ -150,9 +150,15 @@ correction usually gets the model to the point where it rarely makes mistakes.
 
 `--sandbox` is for trying the app without a game or your real data. Hush makes
 its own frames, text that says what each frame is and what the model "predicts",
-instead of taking them from the extension. Your active model is read but
-nothing is written anywhere except the sandbox directory, which is shown in the
-window title and logged at startup. Hush never deletes it; macOS clears `/tmp`
+instead of taking them from the extension. An orange bar across the top sets
+both: **True** (what the next frames really are) and **Predicted** (what the
+model will say). For example, true content with predicted ad makes Hush mute by
+mistake within two frames, ready for Wrong mute; true ad with predicted content
+is a missed ad. There's no tab to silence, so the bar also shows 🔇 Muted or
+🔊 Sound on. Setting the monitoring interval to 0.5 s in Settings speeds things up.
+
+Your active model is read but nothing is written anywhere except the sandbox
+directory, which is shown in the bar and the window title, and logged at startup. Hush never deletes it; macOS clears `/tmp`
 on its own. Settings in the sandbox start at their defaults and don't affect
 your real ones, so to try the phone remote alongside a running Hush, add
 `--remote-port 5151`.
@@ -235,6 +241,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-338 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+344 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

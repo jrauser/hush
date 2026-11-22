@@ -51,7 +51,8 @@ from hush.remote_server import (
     RemoteServer, RemoteSnapshot, RemoteTraining, remote_port_to_use, remote_url,
 )
 from hush.sandbox import (
-    SandboxControls, SandboxPathError, SandboxPaths, SyntheticSource, check_sandbox_paths,
+    SandboxBar, SandboxControls, SandboxPathError, SandboxPaths, SyntheticSource,
+    check_sandbox_paths,
 )
 from hush.server import HushServer, FrameData
 from hush.model_browser import ModelBrowser
@@ -437,6 +438,11 @@ class HushApp(QMainWindow):
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
+
+        self._sandbox_bar: Optional[SandboxBar] = None
+        if self._sandbox_controls:
+            self._sandbox_bar = SandboxBar(self._sandbox_controls, self.args.sandbox_dir)
+            main_layout.addWidget(self._sandbox_bar)
 
         # Header bar
         header = QWidget()
@@ -1590,6 +1596,8 @@ class HushApp(QMainWindow):
             self._update_status_live()
         else:
             self._update_status_bulk()
+        if self._sandbox_bar:
+            self._sandbox_bar.show_muted(self._server.extension.muted)
         self._publish_remote()
 
     # ── Phone remote ──────────────────────────────────────────────────────────

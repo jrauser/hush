@@ -21,8 +21,10 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QRadioButton, QWidget
 
+from hush.frame_pipeline import LABEL_NAMES
 from hush.server import ExtensionState, FrameData
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,10 @@ WIDEST_LINE = "predicted: neither"  # the longest line a frame can show
 BACKGROUND = (40, 40, 40)
 TEXT_COLOR = (235, 235, 235)
 JPEG_QUALITY = 85
+
+BAR_STYLE = "background: #f39c12; color: #1a1a1a;"
+MUTED_TEXT = "\U0001F507 Muted"
+SOUND_ON_TEXT = "\U0001F50A Sound on"
 
 
 class SandboxPathError(Exception):
@@ -177,3 +183,53 @@ class SyntheticSource:
         self.frame_count += 1
         image = render_frame(self.frame_count, self.controls.truth, self.controls.predicted)
         self.on_frame(FrameData(image_bytes=image, timestamp="", tab_url="sandbox"))
+
+
+class SandboxBar(QWidget):
+    """The strip across the top of a sandbox window.
+
+    It says loudly that this is the sandbox and where it writes, sets what
+    the next frames are and what the model will say, and shows whether Hush
+    has muted (there's no tab to hear it).
+    """
+
+    def __init__(self, controls: SandboxControls, sandbox_dir: str, parent=None):
+        super().__init__(parent)
+        self._controls = controls
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(BAR_STYLE)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 6, 16, 6)
+
+        title = QLabel(f"<b>SANDBOX</b> \u00b7 writing to {sandbox_dir}")
+        layout.addWidget(title)
+        layout.addSpacing(24)
+        self.truth_buttons = self._add_choice(layout, "True:", "truth")
+        layout.addSpacing(16)
+        self.predicted_buttons = self._add_choice(layout, "Predicted:", "predicted")
+        layout.addStretch(1)
+        self.mute_label = QLabel()
+        layout.addWidget(self.mute_label)
+        self.show_muted(False)
+
+    def _add_choice(self, layout, caption: str, field: str) -> dict[str, QRadioButton]:
+        """Radio buttons, one per label, that set `field` on the controls."""
+        layout.addWidget(QLabel(caption))
+        group = QButtonGroup(self)
+        buttons = {}
+        for label in LABEL_NAMES:
+            button = QRadioButton(label)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keys stay with the grid
+            button.setChecked(label == getattr(self._controls, field))
+            button.clicked.connect(lambda _, lbl=label: self._choose(field, lbl))
+            group.addButton(button)
+            layout.addWidget(button)
+            buttons[label] = button
+        return buttons
+
+    def _choose(self, field: str, label: str):
+        setattr(self._controls, field, label)
+        logger.info("Sandbox: %s is now %s", field, label)
+
+    def show_muted(self, muted: bool):
+        self.mute_label.setText(MUTED_TEXT if muted else SOUND_ON_TEXT)

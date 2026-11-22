@@ -1,6 +1,6 @@
 # Sandbox — Plan
 
-**Status:** DRAFT, awaiting review.
+**Status:** COMPLETE. Verified in the real app and merged to `main`.
 
 ---
 

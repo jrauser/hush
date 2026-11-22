@@ -2,18 +2,17 @@
 
 ## Where things stand
 
-Shipped through feature 07. The working system is the v2 Chrome extension + PyQt6 desktop app, with:
+Shipped: features 01–07 and 09. The working system is the v2 Chrome extension + PyQt6 desktop app, with:
 
 - in-app training and a model browser;
 - score sort for finding labeling errors;
 - a double-clickable `Hush.app` launcher on macOS;
-- an opt-in phone remote. Wrong mute, Missed ad (bracket, nudge, mark), Retrain with a hot-swap, Undo, tap-to-view-and-relabel and Pause all work from a phone on the same Wi-Fi.
+- an opt-in phone remote. Wrong mute, Missed ad (bracket, nudge, mark), Retrain with a hot-swap, Undo, tap-to-view-and-relabel and Pause all work from a phone on the same Wi-Fi;
+- a sandbox mode (`--sandbox`) for trying the UI on synthetic frames with a forced prediction, writing only to `/tmp/hush_sandbox_*`.
 
 See `README.md` for how to use it.
 
-Feature 08 (the same corrections in the desktop's Monitor mode) is paused after Phase 2 on the `desktop-corrections` branch, to be verified with the sandbox.
-
-Feature 09, sandbox mode, is in progress on the `sandbox` branch. Phase 1 is done: `--sandbox` runs the app on synthetic text frames with a forced prediction, writing only to a new `/tmp/hush_sandbox_*` directory, with guards and a test that the real data is untouched. Phase 2 (the sandbox bar with True/Predicted controls and a mute indicator) hasn't started, so for now the controls can only be changed from tests.
+Feature 08 (the same corrections in the desktop's Monitor mode) is paused after Phase 2 on the `desktop-corrections` branch. Next: merge `main` into it, so it has the sandbox, then verify Phases 1–2 with the sandbox and build Phase 3.
 
 ## Feature index
 

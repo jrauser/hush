@@ -44,7 +44,7 @@
   - the override (forces the label, still runs the extractor, drives the FSM, survives `swap_classifier`);
   - `default_model_path(models_dir)`;
   - Retrain's `model_out`.
-- The suite went from 299 to 338 tests.
+- The suite went from 299 to 338 tests in Phase 1.
 
 ### Tried for real (headless)
 
@@ -65,3 +65,29 @@ Running the tests with `uv run` (on `desktop-corrections`, before this branch) r
 - **scikit-learn went from 1.8.0 to 1.9.1,** and the pickled models (trained with 1.8.0) failed to load with `No module named '_loss'`. Found by the headless sandbox run, and fixed by reinstalling `scikit-learn==1.8.0`. Logged in `STATUS.md` as an open item.
 
 Other packages, such as torch and numpy, stay at the versions the sync installed; the exact earlier versions weren't recorded. Run things the README's way, `.venv/bin/python -m …`, never `uv run`.
+
+## Phase 2: the sandbox bar (2026-11-21)
+
+- **`SandboxBar` lives in `sandbox.py`,** so `v2app.py` only creates it, at the very top of the window, and calls `show_muted()` from `_update_status()`. That already runs after every frame and every correction, so the indicator follows mutes from the FSM, Wrong mute and Missed ad alike.
+- **The bar holds:**
+  - "**SANDBOX** · writing to /tmp/hush_sandbox_…";
+  - True and Predicted radio groups (ad / content / neither) that write to `SandboxControls`;
+  - "🔇 Muted" or "🔊 Sound on" on the right.
+
+  The radio buttons use `NoFocus`, so the grid keeps the label keys.
+- **`WA_StyledBackground` is needed** for a plain `QWidget` to paint its stylesheet background.
+- **Checked offscreen** by grabbing the window. The bar is legible, and forcing "predicted: ad" mutes Hush and fills the grid with red `ad 95%` frames.
+- **Tests (`TestSandboxBar`):**
+  - the bar exists only in the sandbox;
+  - it shows the sandbox path;
+  - the Predicted button sets the next frame's prediction;
+  - the True button sets the controls;
+  - the mute indicator follows a forced mute and a Wrong mute;
+  - no button takes keyboard focus.
+
+  The suite is at 344 tests.
+- **Not done:** the log lines "Extension connected" and "Telling extension to capture" still appear in the sandbox. They come from the app's normal path and are harmless, so I left them.
+
+## Verified and merged (2026-11-21)
+
+Tried in the real app: the bar, forced mutes and the corrections all work. One surprise: selecting a frame doesn't freeze the grid. That's expected, because freezing is feature 08 Phase 1 and lives on `desktop-corrections`, which `main` doesn't have yet. Merged `sandbox` into `main`.

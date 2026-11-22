@@ -14,11 +14,14 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from hush import sandbox  # noqa: E402
 from hush.label_store import LabelStore  # noqa: E402
-from hush.sandbox import SandboxPathError, SyntheticSource  # noqa: E402
+from PyQt6.QtCore import Qt  # noqa: E402
+
+from hush.sandbox import MUTED_TEXT, SOUND_ON_TEXT, SandboxPathError, SyntheticSource  # noqa: E402
+from hush.remote_server import CMD_WRONG_MUTE  # noqa: E402
 from hush.settings_dialog import KEY_ACTIVE_MODEL, KEY_SCREENSHOT_DIR  # noqa: E402
 from hush.v2app import MODE_BULK, MODE_LIVE, HushApp, enter_sandbox  # noqa: E402
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes  # noqa: E402
@@ -177,6 +180,49 @@ class TestSandboxApp:
         _tick(app, 1)
         app.close()
         assert os.path.isdir(app.args.sandbox_dir)
+
+
+class TestSandboxBar:
+    def test_only_in_the_sandbox(self, qapp, production, make_sandbox_app):
+        assert make_sandbox_app()._sandbox_bar is not None
+        args = _args(production)
+        args.db = ":memory:"
+        with patch("hush.v2app.HushServer"):
+            normal = HushApp(args)
+        try:
+            assert normal._sandbox_bar is None
+        finally:
+            normal.close()
+
+    def test_shows_where_it_writes(self, make_sandbox_app):
+        app = make_sandbox_app()
+        texts = [label.text() for label in app._sandbox_bar.findChildren(QLabel)]
+        assert any("SANDBOX" in t and app.args.sandbox_dir in t for t in texts)
+
+    def test_predicted_button_sets_the_next_prediction(self, make_sandbox_app):
+        app = make_sandbox_app()
+        app._sandbox_bar.predicted_buttons["ad"].click()
+        _tick(app, 1)
+        assert app._history[-1].pred_label == "ad"
+
+    def test_true_button_sets_the_next_frame(self, make_sandbox_app):
+        app = make_sandbox_app()
+        app._sandbox_bar.truth_buttons["neither"].click()
+        assert app._sandbox_controls.truth == "neither"
+
+    def test_mute_indicator_follows_hush(self, make_sandbox_app):
+        app = make_sandbox_app()
+        assert app._sandbox_bar.mute_label.text() == SOUND_ON_TEXT
+        app._sandbox_bar.predicted_buttons["ad"].click()
+        _tick(app, 2)
+        assert app._sandbox_bar.mute_label.text() == MUTED_TEXT
+        app._on_remote_command(CMD_WRONG_MUTE, {})
+        assert app._sandbox_bar.mute_label.text() == SOUND_ON_TEXT
+
+    def test_buttons_never_take_keyboard_focus(self, make_sandbox_app):
+        bar = make_sandbox_app()._sandbox_bar
+        for button in [*bar.truth_buttons.values(), *bar.predicted_buttons.values()]:
+            assert button.focusPolicy() == Qt.FocusPolicy.NoFocus
 
 
 def test_a_sandbox_session_leaves_the_real_data_untouched(make_sandbox_app, production):
