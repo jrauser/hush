@@ -32,6 +32,7 @@ def make_fake_pipeline(
     pipeline.store = store
     pipeline.screenshot_dir = hard_dir
     pipeline._temp_dir = tempfile.mkdtemp(prefix="hush_test_")
+    pipeline.prediction_override = None
 
     # Fake classifier
     clf = MagicMock()

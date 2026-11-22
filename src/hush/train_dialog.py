@@ -37,13 +37,14 @@ class TrainDialog(QDialog):
 
     training_complete = pyqtSignal(object)  # TrainResult
 
-    def __init__(self, db_path: str, parent=None):
+    def __init__(self, db_path: str, models_dir: str, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Train Model")
         self.setMinimumWidth(440)
         self.setModal(True)
 
         self._db_path = db_path
+        self._models_dir = models_dir
         self._store = LabelStore(db_path)
         self._worker = None
         self._result = None
@@ -169,7 +170,7 @@ class TrainDialog(QDialog):
     def _on_train_clicked(self):
         stem = self._name_edit.text().strip() or os.path.splitext(
             os.path.basename(default_model_path()))[0]
-        model_out = os.path.join('models', stem + '.joblib')
+        model_out = os.path.join(self._models_dir, stem + '.joblib')
 
         self._info_label.setText("Training in progress...")
         self._warning_label.setVisible(False)

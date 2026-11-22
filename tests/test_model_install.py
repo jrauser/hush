@@ -29,6 +29,7 @@ def _fake_app(pipeline=None, history=()):
         _pending_user_unmuted=True,
         _pending_user_muted=True,
         _missed_ad_muted=False,
+        _sandbox_controls=None,
         args=SimpleNamespace(screenshot_dir="shots", mute_delay=2, unmute_delay=3),
     )
     app._teardown_live = lambda: HushApp._teardown_live(app)

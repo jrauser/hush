@@ -1,8 +1,29 @@
 import json
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
+
+
+def read_setting(db_path, key):
+    """Read one setting without writing to the database, or None.
+
+    Opens the file read-only, so unlike LabelStore it never creates the
+    file, its tables or a journal. Returns None if the file, the settings
+    table or the key is missing.
+    """
+    try:
+        conn = sqlite3.connect(Path(db_path).absolute().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.OperationalError:
+        return None
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
+    return row[0] if row else None
 
 
 class LabelStore:

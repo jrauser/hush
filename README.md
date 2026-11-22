@@ -144,7 +144,18 @@ correction usually gets the model to the point where it rarely makes mistakes.
   --unmute-delay N     Content frames before unmuting (default: 3)
   --history-size N     Frames kept in the live monitor history (default: 150)
   --remote-port PORT   Run the phone remote on PORT, overriding Settings; 0 = off
+  --sandbox            Try the app with synthetic frames; everything it writes goes
+                       to a new /tmp/hush_sandbox_* directory (see below)
 ```
+
+`--sandbox` is for trying the app without a game or your real data. Hush makes
+its own frames, text that says what each frame is and what the model "predicts",
+instead of taking them from the extension. Your active model is read but
+nothing is written anywhere except the sandbox directory, which is shown in the
+window title and logged at startup. Hush never deletes it; macOS clears `/tmp`
+on its own. Settings in the sandbox start at their defaults and don't affect
+your real ones, so to try the phone remote alongside a running Hush, add
+`--remote-port 5151`.
 
 ### Launching from Finder (macOS)
 
@@ -199,6 +210,7 @@ hush/
 │   ├── server.py             FastAPI server (HTTP + WebSocket)
 │   ├── remote_server.py      Phone remote server (LAN, opt-in)
 │   ├── remote_page.html      Phone remote page
+│   ├── sandbox.py            Sandbox mode: synthetic frames, throwaway storage
 │   ├── corrections.py        Finds the frames behind a wrong mute
 │   ├── frame_pipeline.py     Frame classification pipeline
 │   ├── train.py              Feature extraction + classifier training
@@ -223,6 +235,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-299 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+338 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
-selection, and database operations.
+selection, database operations, and sandbox isolation.

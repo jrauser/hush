@@ -5,6 +5,7 @@ use, so no QApplication or widgets are needed. The pipeline is the shared
 fake (real FSM and storage, fake classifier).
 """
 
+import os
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -63,7 +64,7 @@ class FakeApp:
         self._store.get_training_runs.return_value = [
             {"model_path": "models/old.joblib", "cv_auc_mean": 0.95},
         ]
-        self.args = SimpleNamespace(interval=2.0, db="hush.db")
+        self.args = SimpleNamespace(interval=2.0, db="hush.db", models_dir="models")
         self._load_model = MagicMock()
         self._publish_remote = MagicMock()
         self._render_grid = MagicMock()
@@ -262,6 +263,13 @@ class TestRetrain:
         assert worker_cls.call_args.kwargs["extractor_name"] == "clip"
         worker_cls.return_value.start.assert_called_once()
         assert app._training.state == TRAINING_RUNNING
+
+    def test_saves_the_model_in_the_apps_models_dir(self, app, worker_cls):
+        app.args.models_dir = "/somewhere/models"
+        app.feed(CONTENT)
+        app._on_remote_command(CMD_RETRAIN, {})
+        model_out = worker_cls.call_args.kwargs["model_out"]
+        assert os.path.dirname(model_out) == "/somewhere/models"
 
     def test_second_request_while_running_ignored(self, app, worker_cls):
         app.feed(CONTENT)

@@ -51,13 +51,14 @@ class SettingsDialog(QDialog):
 
     settings_changed = pyqtSignal(dict)
 
-    def __init__(self, db_path: str, current: dict, parent=None):
+    def __init__(self, db_path: str, current: dict, models_dir: str, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setMinimumWidth(460)
         self.setModal(True)
 
         self._db_path = db_path
+        self._models_dir = models_dir  # passed on to the model browser
         self._values = dict(current)  # working copy — mutated by browse actions
 
         self._build_ui()
@@ -165,6 +166,7 @@ class SettingsDialog(QDialog):
         from hush.model_browser import ModelBrowser  # noqa: PLC0415
         browser = ModelBrowser(
             self._db_path,
+            self._models_dir,
             active_model_path=self._values.get(KEY_ACTIVE_MODEL, ''),
             parent=self,
         )

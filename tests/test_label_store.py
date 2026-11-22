@@ -4,6 +4,8 @@ import sqlite3
 import numpy as np
 import pytest
 
+from hush.label_store import LabelStore, read_setting
+
 
 class TestAddAndRetrieve:
     def test_add_returns_rowid(self, store):
@@ -207,3 +209,40 @@ class TestFeatures:
             "SELECT name FROM sqlite_master WHERE type='table' AND name='features'"
         ).fetchall()
         assert len(tables) == 1
+
+
+class TestReadSettingReadOnly:
+    def _db_with_setting(self, tmp_path):
+        path = tmp_path / "hush.db"
+        store = LabelStore(str(path))
+        store.set_setting("active_model", "models/m.joblib")
+        store.conn.close()
+        return path
+
+    def test_returns_the_value(self, tmp_path):
+        path = self._db_with_setting(tmp_path)
+        assert read_setting(str(path), "active_model") == "models/m.joblib"
+
+    def test_missing_key_is_none(self, tmp_path):
+        path = self._db_with_setting(tmp_path)
+        assert read_setting(str(path), "nope") is None
+
+    def test_missing_file_is_none_and_not_created(self, tmp_path):
+        path = tmp_path / "absent.db"
+        assert read_setting(str(path), "active_model") is None
+        assert not path.exists()
+
+    def test_missing_table_is_none(self, tmp_path):
+        path = tmp_path / "empty.db"
+        sqlite3.connect(path).close()
+        assert read_setting(str(path), "active_model") is None
+
+    def test_leaves_the_database_untouched(self, tmp_path):
+        path = self._db_with_setting(tmp_path)
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        files_before = sorted(p.name for p in tmp_path.iterdir())
+
+        read_setting(str(path), "active_model")
+
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+        assert sorted(p.name for p in tmp_path.iterdir()) == files_before

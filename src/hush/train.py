@@ -152,9 +152,13 @@ class TrainingError(Exception):
 
 # ── core training function ───────────────────────────────────────────────────
 
-def default_model_path() -> str:
-    """Generate a timestamped model output path."""
-    return 'models/classifier_' + datetime.now().strftime('%Y%m%d_%H%M%S') + '.joblib'
+DEFAULT_MODELS_DIR = 'models'
+
+
+def default_model_path(models_dir: str = DEFAULT_MODELS_DIR) -> str:
+    """Generate a timestamped model output path in *models_dir*."""
+    stem = 'classifier_' + datetime.now().strftime('%Y%m%d_%H%M%S')
+    return os.path.join(models_dir, stem + '.joblib')
 
 
 def train_model(

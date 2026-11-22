@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 
 from hush.label_store import LabelStore
-from hush.train import TrainResult, TrainingError, train_model
+from hush.train import (
+    DEFAULT_MODELS_DIR, TrainResult, TrainingError, default_model_path, train_model,
+)
 
 
 @pytest.fixture
@@ -516,3 +518,13 @@ class TestScoreLabeledFrames:
         sorted_ids = sorted(scores, key=lambda sid: scores[sid][0])
         p_true_values = [scores[sid][0] for sid in sorted_ids]
         assert p_true_values == sorted(p_true_values)
+
+
+class TestDefaultModelPath:
+    def test_defaults_to_the_models_directory(self):
+        path = default_model_path()
+        assert os.path.dirname(path) == DEFAULT_MODELS_DIR
+        assert path.endswith(".joblib")
+
+    def test_uses_the_given_directory(self, tmp_path):
+        assert os.path.dirname(default_model_path(str(tmp_path))) == str(tmp_path)

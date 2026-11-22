@@ -12,7 +12,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import joblib
 import numpy as np
@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 LABEL_NAMES = ["ad", "content", "neither"]
 UNCERTAIN_THRESH = 0.80
+# A forced prediction gets this probability; the rest is shared by the others.
+OVERRIDE_CONFIDENCE = 0.95
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -141,6 +143,13 @@ def bundle_extractor(bundle: dict) -> str:
     return bundle.get("extractor", DEFAULT_BUNDLE_EXTRACTOR)
 
 
+def forced_probs(label: str) -> np.ndarray:
+    """Confident class probabilities for `label`, as if a model had said it."""
+    probs = np.full(len(LABEL_NAMES), (1 - OVERRIDE_CONFIDENCE) / (len(LABEL_NAMES) - 1))
+    probs[LABEL_NAMES.index(label)] = OVERRIDE_CONFIDENCE
+    return probs
+
+
 class FramePipeline:
     """Processes incoming frames: classify, update FSM, manage temp files."""
 
@@ -151,11 +160,15 @@ class FramePipeline:
         screenshot_dir: str = "screenshots",
         mute_delay: int = 2,
         unmute_delay: int = 3,
+        prediction_override: Optional[Callable[[], Optional[str]]] = None,
     ):
         """Args:
             bundle: a validated model bundle, as returned by load_model().
+            prediction_override: returns a label to report instead of the
+                classifier's prediction, or None to keep it. Sandbox only.
         """
         self.store = store
+        self.prediction_override = prediction_override
         self.screenshot_dir = screenshot_dir
         os.makedirs(screenshot_dir, exist_ok=True)
 
@@ -239,6 +252,9 @@ class FramePipeline:
         probs3 = np.zeros(3)
         for col, cls in enumerate(self._clf.classes_):
             probs3[cls] = raw[0, col]
+        forced = self.prediction_override() if self.prediction_override else None
+        if forced is not None:
+            probs3 = forced_probs(forced)
 
         pred_label = LABEL_NAMES[int(np.argmax(probs3))]
         prob_ad = float(probs3[self._ad_class])

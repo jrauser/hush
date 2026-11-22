@@ -12,7 +12,7 @@ import pytest
 import torch
 from PIL import Image
 
-from hush.frame_pipeline import build_extractor, bundle_extractor
+from hush.frame_pipeline import OVERRIDE_CONFIDENCE, build_extractor, bundle_extractor
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes
 
 
@@ -300,3 +300,41 @@ class TestBuildExtractor:
         img = Image.new("RGB", (100, 75))
         result = extractor(img)
         assert result.shape == (1, 512)
+
+
+class TestPredictionOverride:
+    def test_forces_the_label_confidently(self):
+        pipeline = make_fake_pipeline(ad_prob=0.05, content_prob=0.90, neither_prob=0.05)
+        pipeline.prediction_override = lambda: "ad"
+        result = pipeline.process_frame(make_jpeg_bytes())
+        assert result.pred_label == "ad"
+        assert result.prob_ad == pytest.approx(OVERRIDE_CONFIDENCE)
+        assert sum(result.probs) == pytest.approx(1.0)
+        assert not result.uncertain
+
+    def test_still_runs_the_extractor(self):
+        pipeline = make_fake_pipeline()
+        pipeline.prediction_override = lambda: "neither"
+        pipeline.process_frame(make_jpeg_bytes())
+        pipeline._extract.assert_called_once()
+
+    def test_none_keeps_the_classifier_prediction(self):
+        pipeline = make_fake_pipeline(ad_prob=0.05, content_prob=0.90, neither_prob=0.05)
+        pipeline.prediction_override = lambda: None
+        assert pipeline.process_frame(make_jpeg_bytes()).pred_label == "content"
+
+    def test_drives_the_mute_fsm(self):
+        pipeline = make_fake_pipeline(mute_delay=2)
+        pipeline.prediction_override = lambda: "ad"
+        pipeline.process_frame(make_jpeg_bytes())
+        assert pipeline.process_frame(make_jpeg_bytes()).fsm_action == "mute"
+
+    def test_survives_a_classifier_swap(self):
+        pipeline = make_fake_pipeline()
+        override = lambda: "ad"  # noqa: E731
+        pipeline.prediction_override = override
+        pipeline.swap_classifier({
+            "classifier": pipeline._clf, "label_map": pipeline._label_map, "extractor": "clip",
+        })
+        assert pipeline.prediction_override is override
+        assert pipeline.process_frame(make_jpeg_bytes()).pred_label == "ad"

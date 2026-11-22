@@ -42,7 +42,7 @@ from PyQt6.QtWidgets import (
 from hush.app_icon import app_icon
 from hush.corrections import MissedAdRange, last_mute_episode
 from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult, load_model
-from hush.label_store import LabelStore
+from hush.label_store import LabelStore, read_setting
 from hush.selection import SelectionManager
 from hush.remote_server import (
     CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
@@ -50,9 +50,12 @@ from hush.remote_server import (
     TRAINING_DONE, TRAINING_FAILED, TRAINING_RUNNING,
     RemoteServer, RemoteSnapshot, RemoteTraining, remote_port_to_use, remote_url,
 )
+from hush.sandbox import (
+    SandboxControls, SandboxPathError, SandboxPaths, SyntheticSource, check_sandbox_paths,
+)
 from hush.server import HushServer, FrameData
 from hush.model_browser import ModelBrowser
-from hush.train import score_labeled_frames
+from hush.train import DEFAULT_MODELS_DIR, default_model_path, score_labeled_frames
 from hush.train_worker import TrainWorker
 from hush.settings_dialog import (
     KEY_ACTIVE_MODEL, KEY_BULK_INTERVAL, KEY_LIVE_INTERVAL,
@@ -331,7 +334,10 @@ class HushApp(QMainWindow):
     def __init__(self, args):
         super().__init__()
         self.args = args
-        self.setWindowTitle("Hush")
+        if args.sandbox_dir:
+            self.setWindowTitle(f"Hush \u2014 SANDBOX \u2014 {args.sandbox_dir}")
+        else:
+            self.setWindowTitle("Hush")
         self.resize(960, 540)
 
         self._store = LabelStore(args.db)
@@ -385,13 +391,22 @@ class HushApp(QMainWindow):
         self._bridge.connection_changed.connect(self._on_connection_changed)
         self._bridge.remote_command.connect(self._on_remote_command)
 
-        # Server
-        self._server = HushServer(
-            port=args.port,
-            on_frame=lambda fd: self._bridge.frame_received.emit(fd),
-            on_override=lambda m: self._bridge.override_received.emit(m),
-            on_connection_change=lambda c: self._bridge.connection_changed.emit(c),
-        )
+        # Frame source: the extension server, or synthetic frames in the sandbox
+        self._sandbox_controls: Optional[SandboxControls] = None
+        if args.sandbox_dir:
+            self._sandbox_controls = SandboxControls()
+            self._server = SyntheticSource(
+                self._sandbox_controls,
+                on_frame=lambda fd: self._bridge.frame_received.emit(fd),
+                on_connection_change=lambda c: self._bridge.connection_changed.emit(c),
+            )
+        else:
+            self._server = HushServer(
+                port=args.port,
+                on_frame=lambda fd: self._bridge.frame_received.emit(fd),
+                on_override=lambda m: self._bridge.override_received.emit(m),
+                on_connection_change=lambda c: self._bridge.connection_changed.emit(c),
+            )
 
         # Override CLI arg defaults with any persisted settings
         self._load_persisted_settings()
@@ -805,12 +820,17 @@ class HushApp(QMainWindow):
             screenshot_dir=self.args.screenshot_dir,
             mute_delay=self.args.mute_delay,
             unmute_delay=self.args.unmute_delay,
+            prediction_override=self._sandbox_prediction if self._sandbox_controls else None,
         )
         logger.info("Loaded model with a new pipeline: %s", model_path)
 
+    def _sandbox_prediction(self) -> str:
+        return self._sandbox_controls.predicted
+
     def _open_model_browser(self):
         active = self._store.get_setting(KEY_ACTIVE_MODEL, '')
-        browser = ModelBrowser(self.args.db, active_model_path=active, parent=self)
+        browser = ModelBrowser(self.args.db, self.args.models_dir, active_model_path=active,
+                               parent=self)
         browser.model_selected.connect(self._load_model)
         browser.exec()
 
@@ -841,7 +861,7 @@ class HushApp(QMainWindow):
             KEY_REMOTE_ENABLED: self._store.get_setting(KEY_REMOTE_ENABLED, ''),
             KEY_REMOTE_PORT: self._store.get_setting(KEY_REMOTE_PORT, '') or DEFAULT_REMOTE_PORT,
         }
-        dialog = SettingsDialog(self.args.db, current, parent=self)
+        dialog = SettingsDialog(self.args.db, current, self.args.models_dir, parent=self)
         dialog.settings_changed.connect(self._apply_settings)
         dialog.exec()
 
@@ -865,10 +885,20 @@ class HushApp(QMainWindow):
             self._pipeline.fsm.mute_delay = self.args.mute_delay
             self._pipeline.fsm.unmute_delay = self.args.unmute_delay
 
-        self.args.screenshot_dir = settings.get(KEY_SCREENSHOT_DIR, self.args.screenshot_dir)
+        self._set_screenshot_dir(settings.get(KEY_SCREENSHOT_DIR, self.args.screenshot_dir))
 
         self._sync_remote()
         self._update_status()
+
+    def _set_screenshot_dir(self, path: str):
+        """Use a new screenshot folder, unless it would let the sandbox escape."""
+        if self.args.sandbox_dir:
+            try:
+                check_sandbox_paths(self.args.sandbox_dir, [path])
+            except SandboxPathError as e:
+                logger.warning("Sandbox: ignoring the screenshot folder setting: %s", e)
+                return
+        self.args.screenshot_dir = path
 
     # ── Action button (Pause/Resume in Live, Start/Stop in Bulk) ─────────────
 
@@ -1750,6 +1780,7 @@ class HushApp(QMainWindow):
         worker = TrainWorker(
             self.args.db,
             extractor_name=self._pipeline.extractor_name,
+            model_out=default_model_path(self.args.models_dir),
             notes=RETRAIN_NOTES,
         )
         worker.progress.connect(self._on_retrain_progress)
@@ -1959,6 +1990,28 @@ class HushApp(QMainWindow):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+def enter_sandbox(args):
+    """Point every path Hush writes to into a new sandbox directory.
+
+    The starting model is looked up in the real database first, read-only.
+    Raises SandboxPathError if any write path ends up outside the sandbox.
+    """
+    real_model = read_setting(args.db, KEY_ACTIVE_MODEL)
+    if real_model and os.path.isfile(real_model):
+        args.model = real_model
+    paths = SandboxPaths.create()
+    args.db = paths.db
+    args.screenshot_dir = paths.screenshot_dir
+    args.models_dir = paths.models_dir
+    check_sandbox_paths(paths.root, [args.db, args.screenshot_dir, args.models_dir])
+    args.sandbox_dir = paths.root
+    logger.warning("SANDBOX: all data goes to %s", paths.root)
+    logger.warning("SANDBOX:   database    %s", args.db)
+    logger.warning("SANDBOX:   screenshots %s", args.screenshot_dir)
+    logger.warning("SANDBOX:   models      %s", args.models_dir)
+    logger.warning("SANDBOX: starting model %s (read only)", args.model)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Hush v2 — ad muting monitor with Chrome extension support.",
@@ -2005,12 +2058,24 @@ def main():
         "--screenshot-dir", default="screenshots", dest="screenshot_dir",
         help="Where to save screenshots (default: screenshots/)",
     )
+    parser.add_argument(
+        "--sandbox", action="store_true",
+        help="Try the app with synthetic frames. Everything it writes goes to a "
+             "new /tmp/hush_sandbox_* directory; your real data is never touched.",
+    )
+    parser.set_defaults(models_dir=DEFAULT_MODELS_DIR, sandbox_dir=None)
     args = parser.parse_args()
 
     logging.basicConfig(
         level=logging.INFO,
         format="[%(name)s] %(levelname)s: %(message)s",
     )
+    if args.sandbox:
+        try:
+            enter_sandbox(args)
+        except SandboxPathError as e:
+            logger.error("Sandbox: %s. Refusing to start.", e)
+            sys.exit(1)
 
     app = QApplication(sys.argv)
     app.setApplicationName("Hush")

@@ -37,12 +37,14 @@ class ModelBrowser(QDialog):
 
     model_selected = pyqtSignal(str)  # model_path
 
-    def __init__(self, db_path: str, active_model_path: str = "", parent=None):
+    def __init__(self, db_path: str, models_dir: str, active_model_path: str = "",
+                 parent=None):
         super().__init__(parent)
         self.setWindowTitle("Model Browser")
         self.resize(900, 560)
 
         self._db_path = db_path
+        self._models_dir = models_dir  # where the Train dialog saves new models
         self._store = LabelStore(db_path)
         self._active_model_path = active_model_path
         self._runs: list[dict] = []
@@ -301,7 +303,7 @@ class ModelBrowser(QDialog):
     def _on_train_model(self):
         # Lazy import to avoid module-level circularity with train_dialog
         from hush.train_dialog import TrainDialog  # noqa: PLC0415
-        dialog = TrainDialog(self._db_path, parent=self)
+        dialog = TrainDialog(self._db_path, self._models_dir, parent=self)
         dialog.training_complete.connect(self._on_training_complete_in_browser)
         dialog.exec()
 

@@ -19,7 +19,7 @@ def qapp():
 
 
 def _dialog(**current):
-    return SettingsDialog(db_path=":memory:", current=current)
+    return SettingsDialog(db_path=":memory:", current=current, models_dir="models")
 
 
 def test_port_greyed_out_when_remote_off(qapp):

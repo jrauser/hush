@@ -11,7 +11,9 @@ Shipped through feature 07. The working system is the v2 Chrome extension + PyQt
 
 See `README.md` for how to use it.
 
-Next is feature 08: the same corrections in the desktop's Monitor mode, plus a live grid that holds still while frames are selected. Its sketch and plan are written and approved, but implementation hasn't started.
+Feature 08 (the same corrections in the desktop's Monitor mode) is paused after Phase 2 on the `desktop-corrections` branch, to be verified with the sandbox.
+
+Feature 09, sandbox mode, is in progress on the `sandbox` branch. Phase 1 is done: `--sandbox` runs the app on synthetic text frames with a forced prediction, writing only to a new `/tmp/hush_sandbox_*` directory, with guards and a test that the real data is untouched. Phase 2 (the sandbox bar with True/Predicted controls and a mute indicator) hasn't started, so for now the controls can only be changed from tests.
 
 ## Feature index
 
@@ -25,6 +27,7 @@ Next is feature 08: the same corrections in the desktop's Monitor mode, plus a l
 | 06 | `Hush.app` macOS launcher | — | — | `06macos_app_notes.md` |
 | 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | `07phone_remote_notes.md` |
 | 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` | `08desktop_corrections_plan.md` | — |
+| 09 | Sandbox: synthetic frames and throwaway storage for testing the UI | `09sandbox_sketch.md` | `09sandbox_plan.md` | `09sandbox_notes.md` |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 
@@ -39,6 +42,7 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - `src/hush/corrections.py`: pure logic for correcting the monitor. Finds the frames behind the last mute, and guesses where a missed ad started.
 - `src/hush/remote_server.py`, `remote_page.html`: the phone remote, a separate opt-in FastAPI server on the LAN. Turn it on with Settings → Phone remote (off by default; default port 5150; takes effect immediately) or `--remote-port`.
 - `src/hush/mute_fsm.py`: the mute state machine (pure logic).
+- `src/hush/sandbox.py`: sandbox mode (`--sandbox`). `SyntheticSource` stands in for `HushServer` and makes text frames on a timer; `SandboxPaths` and `check_sandbox_paths` keep every write inside `/tmp/hush_sandbox_*`.
 - `src/hush/train.py`, `train_worker.py`, `train_dialog.py`, `model_browser.py`: training and model management. `TrainWorker` runs training off the GUI thread for both the Train dialog and the phone's Retrain.
 - `src/hush/label_store.py`: SQLite layer over `hush.db` (frames, labels, cached features, training runs, settings).
 - `screenshots/`: labeled frames. `models/`: trained bundles. Both are gitignored.
@@ -57,4 +61,5 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 
 - **Choosing a model in Settings doesn't load it until restart (suspected, not checked in the app).** `SettingsDialog._on_accept` saves the settings before emitting `settings_changed`. So `HushApp._apply_settings` compares the new model with the value that was just saved, always finds them equal, and never loads the model. The Models button is unaffected.
 - **Tune the Missed ad start guess.** Each Mark logs `Missed ad marked: N frames; start guess=…, moved ±K frames`. Once there are enough of those lines, check how often the change-point guess lands within a frame or two of where the start ends up, and adjust `CHANGE_POINT_MAX_RATIO` in `corrections.py` if needed.
+- **Trained models only load with the scikit-learn version that trained them.** They're pickled, and `pyproject.toml` allows any `scikit-learn>=1.3`. A 1.8.0 model fails under 1.9.1 with `No module named '_loss'`, so an upgrade (for example, `uv run` re-syncing `.venv`) breaks every existing model. Options: pin scikit-learn, record the version in the bundle and warn on mismatch, or save models in a version-independent form.
 - **SQLite connections are never closed explicitly.** `LabelStore` has no `close()`. `train.py`, `model_browser.py`, `train_dialog.py` and `settings_dialog.py` each open their own connection and rely on garbage collection to close it. That causes an intermittent `ResourceWarning` in the test suite.
