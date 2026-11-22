@@ -29,17 +29,18 @@ CONTENT = [0.03, 0.95, 0.02]
 class FakeApp:
     """Borrows HushApp's handlers; everything else is a stub."""
     _on_remote_command = HushApp._on_remote_command
+    _run_correction = HushApp._run_correction
     _uncorrected_mute_episode = HushApp._uncorrected_mute_episode
-    _remote_wrong_mute = HushApp._remote_wrong_mute
-    _remote_undo = HushApp._remote_undo
-    _remote_relabel = HushApp._remote_relabel
-    _remote_missed_ad_start = HushApp._remote_missed_ad_start
-    _remote_missed_ad_end = HushApp._remote_missed_ad_end
-    _remote_missed_ad_nudge = HushApp._remote_missed_ad_nudge
-    _remote_missed_ad_mark = HushApp._remote_missed_ad_mark
-    _remote_missed_ad_cancel = HushApp._remote_missed_ad_cancel
+    _fix_wrong_mute = HushApp._fix_wrong_mute
+    _undo_correction = HushApp._undo_correction
+    _relabel_frame_by_id = HushApp._relabel_frame_by_id
+    _start_missed_ad = HushApp._start_missed_ad
+    _end_missed_ad = HushApp._end_missed_ad
+    _nudge_missed_ad = HushApp._nudge_missed_ad
+    _mark_missed_ad = HushApp._mark_missed_ad
+    _cancel_missed_ad = HushApp._cancel_missed_ad
     _unmute_after_missed_ad = HushApp._unmute_after_missed_ad
-    _remote_retrain = HushApp._remote_retrain
+    _retrain = HushApp._retrain
     _on_retrain_progress = HushApp._on_retrain_progress
     _on_retrain_finished = HushApp._on_retrain_finished
     _on_retrain_failed = HushApp._on_retrain_failed
@@ -69,7 +70,7 @@ class FakeApp:
         self._publish_remote = MagicMock()
         self._render_grid = MagicMock()
         self._update_status = MagicMock()
-        self._remote_pause = MagicMock()
+        self._toggle_pause_live = MagicMock()
 
     def feed(self, *probs_per_frame):
         """Run frames through the pipeline into the history."""

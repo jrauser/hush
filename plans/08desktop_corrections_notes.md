@@ -34,3 +34,20 @@
   - a relabeled frame stays selected;
   - Esc catches the grid up;
   - Ctrl+Z undoes a desktop relabel.
+
+## Phase 2: shared actions, controls bar, shortcuts, feedback (2026-11-21)
+
+- **Renames.** The phone handlers are now plain app actions: `_fix_wrong_mute`, `_undo_correction`, `_relabel_frame_by_id`, `_start_missed_ad` / `_end_missed_ad` / `_nudge_missed_ad` / `_mark_missed_ad` / `_cancel_missed_ad`, and `_retrain`. `_remote_pause` is gone; the phone's pause command calls `_toggle_pause_live` directly.
+- **One gate.** `_run_correction(action, **args)` holds the gate (Monitor mode, with a model loaded) and the refresh afterwards (grid, status, phone snapshot). The phone dispatcher, the buttons, W/M and Ctrl+Z all go through it.
+- **The Monitor controls bar** is now always visible in Monitor mode. Its enabled states are set in `_update_live_controls()`, which `_update_status()` calls in both modes alongside the phone snapshot, so the desktop and the phone always agree.
+  - **Wrong mute (W)** is enabled only when there's an uncorrected mute.
+  - **Missed ad (M)** becomes **Ad over (M)** while a range is open. Once the range is closed but not yet marked, it's disabled.
+  - **Retrain** is disabled while training.
+  - The display-paused notice sits on the bar's right side.
+  - The buttons use `Qt.FocusPolicy.NoFocus`, so clicking one doesn't take keyboard focus away from the grid's key handling.
+- **Interim limitation.** Until Phase 3, a missed-ad range started on the desktop can only be marked from the phone. The desktop can start it, end it (Ad over) and undo, but not mark it.
+- **The status bar** adds the training text while training or after it finishes, and "Marked N frames as X · Ctrl+Z to undo" for the last correction. The model part shows `_model_summary` (name · AUC), which is computed once per model load, not on every frame.
+- **`RETRAIN_NOTES`** now reads "Retrained from Hush's Retrain button", since the button isn't only on the phone any more.
+- **Tests.** `test_live_grid.py` gained offscreen tests of the bar, W, M, Retrain, the gate, and the status-bar text. The suite went from 316 to 324 tests.
+- **Not yet verified in the real app.** Phase 2 passes its tests but hasn't been tried in the running app. Still to check: W after a real wrong mute; M starting a range (mutes) and Ad over ending it (unmutes); Retrain from the bar; the status-bar messages; and the bar being hidden in Training Data mode.
+- **Paused here.** Work stopped after Phase 2 to build a sandbox mode on its own branch, so that these corrections can be tested without waiting for real mistakes and without writing to the real `hush.db`.

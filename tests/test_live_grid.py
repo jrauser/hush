@@ -78,7 +78,7 @@ class TestFrozenDisplay:
         _feed(app, 3)
 
         assert app._visible_items() == shown
-        assert app._live_controls.isVisibleTo(app)
+        assert app._paused_label.isVisibleTo(app)
         assert "3 new frames" in app._paused_label.text()
 
     def test_esc_clears_and_resumes(self, make_app):
@@ -91,7 +91,7 @@ class TestFrozenDisplay:
 
         assert app._sel.count() == 0
         assert app._visible_items()[0] is _newest(app)
-        assert not app._live_controls.isVisibleTo(app)
+        assert not app._paused_label.isVisibleTo(app)
 
     def test_monitoring_continues_while_frozen(self, make_app):
         app = make_app()
@@ -175,3 +175,91 @@ class TestTrainingDataSelection:
         app._relabel_selected("ad")
 
         assert app._sel.count() == 1
+
+
+# ── Monitor controls bar (08 Phase 2) ─────────────────────────────────────────
+
+import numpy as np  # noqa: E402
+
+AD_PROBS = [0.95, 0.03, 0.02]
+CONTENT_PROBS = [0.03, 0.95, 0.02]
+
+
+def _feed_probs(app, probs, n):
+    app._pipeline._clf.predict_proba.return_value = np.array([probs])
+    _feed(app, n)
+
+
+class TestControlsBar:
+    def test_visible_only_in_monitor_mode(self, make_app):
+        app = make_app()
+        app._update_status()
+        assert app._live_controls.isVisibleTo(app)
+        app._mode = MODE_BULK
+        app._update_status()
+        assert not app._live_controls.isVisibleTo(app)
+
+    def test_wrong_mute_enabled_only_with_an_uncorrected_mute(self, make_app):
+        app = make_app()
+        _feed_probs(app, CONTENT_PROBS, 3)
+        assert not app._wrong_mute_btn.isEnabled()
+        _feed_probs(app, AD_PROBS, 2)  # Hush mutes
+        assert app._wrong_mute_btn.isEnabled()
+
+    def test_w_key_fixes_wrong_mute(self, make_app):
+        app = make_app()
+        _feed_probs(app, AD_PROBS, 2)
+        _press(app, Qt.Key.Key_W, "w")
+        assert app._last_correction.label == "content"
+        app._server.unmute.assert_called()
+        assert not app._wrong_mute_btn.isEnabled()
+
+    def test_m_key_starts_then_ends_a_missed_ad(self, make_app):
+        app = make_app()
+        _feed_probs(app, CONTENT_PROBS, 10)
+        _press(app, Qt.Key.Key_M, "m")
+        assert app._missed_ad is not None and app._missed_ad.is_open
+        assert app._missed_ad_btn.text() == "Ad over (M)"
+        app._server.mute.assert_called_once()
+
+        _press(app, Qt.Key.Key_M, "m")
+
+        assert not app._missed_ad.is_open
+        app._server.unmute.assert_called_once()
+        assert app._missed_ad_btn.text() == "Missed ad (M)"
+        assert not app._missed_ad_btn.isEnabled()  # range awaits marking
+
+    def test_retrain_button_disabled_while_training(self, make_app):
+        app = make_app()
+        _feed(app, 1)
+        with patch("hush.v2app.TrainWorker"):
+            app._retrain_btn.click()
+        assert not app._retrain_btn.isEnabled()
+        app._on_retrain_failed("boom")
+        assert app._retrain_btn.isEnabled()
+
+    def test_corrections_ignored_outside_monitor_mode(self, make_app):
+        app = make_app()
+        _feed_probs(app, AD_PROBS, 2)
+        app._mode = MODE_BULK
+        assert app._run_correction(app._fix_wrong_mute) is False
+        assert app._last_correction is None
+
+
+class TestStatusBarFeedback:
+    def test_reports_last_correction(self, make_app):
+        app = make_app()
+        _feed(app, 3)
+        app._on_thumb_clicked(0, False)
+        _press(app, Qt.Key.Key_A, "a")
+        assert "Marked 1 frame as ad" in app._statusbar.currentMessage()
+        assert "Ctrl+Z to undo" in app._statusbar.currentMessage()
+
+    def test_reports_training_progress(self, make_app):
+        app = make_app()
+        _feed(app, 1)
+        with patch("hush.v2app.TrainWorker"):
+            app._run_correction(app._retrain)
+        app._on_retrain_progress("extracting", 1, 4)
+        app._update_status()
+        assert "Training: extracting features 25%" in app._statusbar.currentMessage()

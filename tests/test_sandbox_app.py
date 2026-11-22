@@ -157,7 +157,7 @@ class TestSandboxApp:
         _tick(app, 2)
         assert app._server.extension.muted
 
-        app._remote_wrong_mute()
+        app._fix_wrong_mute()
 
         assert not app._server.extension.muted
         assert app._last_correction.label == "content"
@@ -233,8 +233,8 @@ def test_a_sandbox_session_leaves_the_real_data_untouched(make_sandbox_app, prod
     # Monitor: a wrong mute, its fix, an undo, and a desktop relabel.
     app._sandbox_controls.predicted = "ad"
     _tick(app, 3)
-    app._remote_wrong_mute()
-    app._remote_undo()
+    app._fix_wrong_mute()
+    app._undo_correction()
     app._on_thumb_clicked(0, False)
     app._relabel_selected("ad")
     assert os.listdir(sandbox_shots)  # the session really wrote frames
@@ -250,7 +250,7 @@ def test_a_sandbox_session_leaves_the_real_data_untouched(make_sandbox_app, prod
     # Retrain, with training stubbed to write a model where it's told.
     app._mode = MODE_LIVE
     with patch("hush.v2app.TrainWorker") as worker_cls:
-        app._remote_retrain()
+        app._retrain()
     model_out = worker_cls.call_args.kwargs["model_out"]
     assert model_out.startswith(app.args.sandbox_dir)
     with open(model_out, "wb") as f:

@@ -15,7 +15,7 @@ import os
 import signal
 import sys
 from collections import deque
-from typing import Optional
+from typing import Callable, Optional
 
 from PyQt6.QtCore import (
     Qt, QTimer, QPoint, QEasingCurve, QPropertyAnimation,
@@ -48,7 +48,7 @@ from hush.selection import SelectionManager
 from hush.remote_server import (
     CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
     CMD_MISSED_AD_START, CMD_PAUSE, CMD_RELABEL, CMD_RETRAIN, CMD_UNDO, CMD_WRONG_MUTE,
-    TRAINING_DONE, TRAINING_FAILED, TRAINING_RUNNING,
+    TRAINING_DONE, TRAINING_FAILED, TRAINING_IDLE, TRAINING_RUNNING,
     RemoteServer, RemoteSnapshot, RemoteTraining, remote_port_to_use, remote_url,
 )
 from hush.sandbox import (
@@ -87,7 +87,9 @@ GRID_MARGIN = 8
 HISTORY_SIZE = 150        # frames kept (5 min at 2 s); the phone shows all of them
 LIVE_DISPLAY_SIZE = 40    # newest frames shown in the desktop grid
 REMOTE_STATUS_NOT_MONITORING = "NOT MONITORING"
-RETRAIN_NOTES = "Retrained from the phone remote"
+RETRAIN_NOTES = "Retrained from Hush's Retrain button"
+MISSED_AD_BUTTON_TEXT = "Missed ad (M)"
+AD_OVER_BUTTON_TEXT = "Ad over (M)"
 TRAIN_STAGE_TEXT = {"extracting": "extracting features", "training": "cross-validating"}
 SLIDE_DURATION_MS = 300
 DEFAULT_MONITOR_INTERVAL = 2.0
@@ -365,6 +367,7 @@ class HushApp(QMainWindow):
         self._missed_ad_muted = False  # did the open missed-ad range mute the tab?
         self._train_worker: Optional[TrainWorker] = None
         self._training = RemoteTraining()
+        self._model_summary = ""  # active model's name and AUC, set on load
 
         # ── Bulk mode state ──────────────────────────────────────────────
         self._bulk_all_rows: list[dict] = []
@@ -591,11 +594,24 @@ class HushApp(QMainWindow):
         self._bulk_controls.setVisible(False)
         main_layout.addWidget(self._bulk_controls)
 
-        # ── Live controls bar (Monitor mode; shown while the display is paused)
+        # ── Live controls bar (Monitor mode only) ────────────────────────
         self._live_controls = QWidget()
         self._live_controls.setStyleSheet("background: #d5d8dc;")
         lc_layout = QHBoxLayout(self._live_controls)
         lc_layout.setContentsMargins(12, 6, 12, 6)
+        self._wrong_mute_btn = self._control_button(
+            "Wrong mute (W)", "#27ae60", "Unmute, and mark the frames behind the last mute as content",
+            lambda: self._run_correction(self._fix_wrong_mute))
+        lc_layout.addWidget(self._wrong_mute_btn)
+        self._missed_ad_btn = self._control_button(
+            MISSED_AD_BUTTON_TEXT, "#c0392b", "Mute now and start marking an ad Hush missed",
+            self._on_missed_ad_key)
+        lc_layout.addWidget(self._missed_ad_btn)
+        self._retrain_btn = self._control_button(
+            "Retrain", "#2980b9", "Train a new model with your corrections and switch to it",
+            lambda: self._run_correction(self._retrain))
+        lc_layout.addWidget(self._retrain_btn)
+        lc_layout.addSpacing(12)
         self._paused_label = QLabel()
         self._paused_label.setFont(QFont("Helvetica", 13, QFont.Weight.Bold))
         self._paused_label.setStyleSheet("color: #c0392b;")
@@ -636,6 +652,19 @@ class HushApp(QMainWindow):
 
         # Keyboard shortcuts
         QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo)
+
+    @staticmethod
+    def _control_button(text: str, color: str, tooltip: str, on_click) -> QPushButton:
+        button = QPushButton(text)
+        button.setToolTip(tooltip)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keys stay with the grid
+        button.setStyleSheet(
+            f"QPushButton {{ background: {color}; color: white; border: none; "
+            f"border-radius: 6px; padding: 6px 14px; font-weight: bold; }}"
+            f"QPushButton:disabled {{ background: #95a5a6; }}"
+        )
+        button.clicked.connect(on_click)
+        return button
 
     # ── Legend ─────────────────────────────────────────────────────────────────
 
@@ -691,6 +720,10 @@ class HushApp(QMainWindow):
 
         if key in label_map and self._sel.count() > 0:
             self._relabel_selected(label_map[key])
+        elif key == "w" and self._mode == MODE_LIVE:
+            self._run_correction(self._fix_wrong_mute)
+        elif key == "m" and self._mode == MODE_LIVE:
+            self._on_missed_ad_key()
         elif key == "d" and self._mode == MODE_BULK and self._sel.count() > 0:
             self._delete_selected()
         elif key == "z":
@@ -810,7 +843,8 @@ class HushApp(QMainWindow):
             self._install_model(bundle, model_path)
             self._model_name = os.path.basename(model_path)
             self._model_path = model_path
-            self._training = RemoteTraining(text=self._describe_model())
+            self._model_summary = self._describe_model()
+            self._training = RemoteTraining(text=self._model_summary)
             self._score_cache = {}
             self._sort_combo.setEnabled(True)
             self._sort_combo.setToolTip("")
@@ -1187,17 +1221,41 @@ class HushApp(QMainWindow):
         elif self._live_display.frozen:
             self._live_display.thaw()
             self._prev_n_placeholders = -1  # redraw cleanly, without a slide
-        self._update_display_paused_notice()
+        self._update_live_controls()
 
-    def _update_display_paused_notice(self):
-        frozen = self._mode == MODE_LIVE and self._live_display.frozen
-        self._live_controls.setVisible(frozen)
+    def _update_live_controls(self):
+        """Show the Monitor controls bar and keep its buttons in step with the app."""
+        live = self._mode == MODE_LIVE
+        self._live_controls.setVisible(live)
+        if not live:
+            return
+        monitoring = self._pipeline is not None
+        self._wrong_mute_btn.setEnabled(
+            monitoring and self._uncorrected_mute_episode() is not None)
+        rng = self._missed_ad
+        self._missed_ad_btn.setText(
+            AD_OVER_BUTTON_TEXT if rng is not None and rng.is_open else MISSED_AD_BUTTON_TEXT)
+        self._missed_ad_btn.setEnabled(
+            monitoring and bool(self._history) and (rng is None or rng.is_open))
+        self._retrain_btn.setEnabled(
+            monitoring and self._training.state != TRAINING_RUNNING)
+
+        frozen = self._live_display.frozen
+        self._paused_label.setVisible(frozen)
         if frozen:
             n_new = self._live_display.new_since_freeze(self._history)
             self._paused_label.setText(
                 f"Display paused \u00b7 {n_new} new frame{'' if n_new == 1 else 's'}"
                 f" \u00b7 Esc to resume"
             )
+
+    def _on_missed_ad_key(self):
+        """M / the Missed ad button: start a range, or end the one that's playing."""
+        rng = self._missed_ad
+        if rng is None:
+            self._run_correction(self._start_missed_ad)
+        elif rng.is_open:
+            self._run_correction(self._end_missed_ad)
 
     def _visible_keys(self) -> list[str]:
         """Return ordered list of selection keys for currently visible items."""
@@ -1553,10 +1611,7 @@ class HushApp(QMainWindow):
         """Undo the last label action: the last correction in Monitor mode,
         the last bulk relabel in Training Data mode."""
         if self._mode == MODE_LIVE:
-            if self._pipeline:
-                self._remote_undo()
-                self._render_grid()
-                self._update_status()
+            self._run_correction(self._undo_correction)
             return
         if not self._undo_stack:
             return
@@ -1654,6 +1709,7 @@ class HushApp(QMainWindow):
             self._update_status_live()
         else:
             self._update_status_bulk()
+        self._update_live_controls()
         if self._sandbox_bar:
             self._sandbox_bar.show_muted(self._server.extension.muted)
         self._publish_remote()
@@ -1712,27 +1768,37 @@ class HushApp(QMainWindow):
 
     def _on_remote_command(self, name: str, args: dict):
         handlers = {
-            CMD_WRONG_MUTE: self._remote_wrong_mute,
-            CMD_UNDO: self._remote_undo,
-            CMD_PAUSE: self._remote_pause,
-            CMD_RELABEL: self._remote_relabel,
-            CMD_MISSED_AD_START: self._remote_missed_ad_start,
-            CMD_MISSED_AD_END: self._remote_missed_ad_end,
-            CMD_MISSED_AD_NUDGE: self._remote_missed_ad_nudge,
-            CMD_MISSED_AD_MARK: self._remote_missed_ad_mark,
-            CMD_MISSED_AD_CANCEL: self._remote_missed_ad_cancel,
-            CMD_RETRAIN: self._remote_retrain,
+            CMD_WRONG_MUTE: self._fix_wrong_mute,
+            CMD_UNDO: self._undo_correction,
+            CMD_PAUSE: self._toggle_pause_live,
+            CMD_RELABEL: self._relabel_frame_by_id,
+            CMD_MISSED_AD_START: self._start_missed_ad,
+            CMD_MISSED_AD_END: self._end_missed_ad,
+            CMD_MISSED_AD_NUDGE: self._nudge_missed_ad,
+            CMD_MISSED_AD_MARK: self._mark_missed_ad,
+            CMD_MISSED_AD_CANCEL: self._cancel_missed_ad,
+            CMD_RETRAIN: self._retrain,
         }
         handler = handlers.get(name)
         if handler is None:
             logger.warning("Unknown remote command: %s", name)
             return
+        self._run_correction(handler, **args)
+
+    def _run_correction(self, action: Callable, **args) -> bool:
+        """Run a monitor correction from the phone or the desktop.
+
+        Corrections only make sense while monitoring with a model loaded.
+        Afterwards the grid, the desktop status and the phone all refresh.
+        Returns whether the action ran.
+        """
         if self._mode != MODE_LIVE or not self._pipeline:
-            logger.info("Ignoring remote %s: not monitoring", name)
-            return
-        handler(**args)
+            logger.info("Ignoring %s: not monitoring", getattr(action, "__name__", action))
+            return False
+        action(**args)
         self._render_grid()
         self._update_status()
+        return True
 
     def _uncorrected_mute_episode(self) -> Optional[list[FrameResult]]:
         """The last mute episode, unless the phone has already corrected it."""
@@ -1741,7 +1807,7 @@ class HushApp(QMainWindow):
             return None
         return episode
 
-    def _remote_wrong_mute(self):
+    def _fix_wrong_mute(self):
         episode = self._uncorrected_mute_episode()
         if episode is None:
             logger.info("Wrong mute: no uncorrected mute episode in history")
@@ -1758,7 +1824,7 @@ class HushApp(QMainWindow):
             len(episode), episode[0].captured_at, episode[-1].captured_at,
         )
 
-    def _remote_undo(self):
+    def _undo_correction(self):
         if self._last_correction is None:
             logger.info("Undo: nothing to undo")
             return
@@ -1767,10 +1833,7 @@ class HushApp(QMainWindow):
         self._last_correction = None
         self._corrected_mute_id = None  # let Wrong mute be used again
 
-    def _remote_pause(self):
-        self._toggle_pause_live()
-
-    def _remote_relabel(self, frame_id: str, label: str):
+    def _relabel_frame_by_id(self, frame_id: str, label: str):
         result = next((r for r in self._history if r.frame_id == frame_id), None)
         if result is None:
             logger.info("Relabel: frame %s is no longer in history", frame_id)
@@ -1779,7 +1842,7 @@ class HushApp(QMainWindow):
 
     # ── Missed ad ─────────────────────────────────────────────────────────────
 
-    def _remote_missed_ad_start(self):
+    def _start_missed_ad(self):
         if self._missed_ad is not None or not self._history:
             return
         self._missed_ad = MissedAdRange(self._history, self.args.interval)
@@ -1793,22 +1856,22 @@ class HushApp(QMainWindow):
         logger.info("Missed ad: range opened, start guessed by %s, %d frames back",
                     self._missed_ad.guess_method, end - start)
 
-    def _remote_missed_ad_end(self):
+    def _end_missed_ad(self):
         if self._missed_ad is None or not self._missed_ad.is_open:
             return
         self._missed_ad.close(self._history)
         self._unmute_after_missed_ad()
 
-    def _remote_missed_ad_nudge(self, edge: str, delta: int):
+    def _nudge_missed_ad(self, edge: str, delta: int):
         if self._missed_ad is not None:
             self._missed_ad.nudge(self._history, edge, delta)
 
-    def _remote_missed_ad_mark(self):
+    def _mark_missed_ad(self):
         if self._missed_ad is None:
             return
         rng = self._missed_ad
         if rng.is_open:
-            self._remote_missed_ad_end()
+            self._end_missed_ad()
         frames = rng.frames(self._history)
         self._last_correction = self._pipeline.relabel_frames(frames, "ad")
         logger.info(
@@ -1817,7 +1880,7 @@ class HushApp(QMainWindow):
         )
         self._missed_ad = None
 
-    def _remote_missed_ad_cancel(self):
+    def _cancel_missed_ad(self):
         if self._missed_ad is None:
             return
         if self._missed_ad.is_open:
@@ -1839,7 +1902,7 @@ class HushApp(QMainWindow):
 
     # ── Retrain ───────────────────────────────────────────────────────────────
 
-    def _remote_retrain(self):
+    def _retrain(self):
         if self._train_worker is not None:
             logger.info("Retrain: already training")
             return
@@ -1916,7 +1979,6 @@ class HushApp(QMainWindow):
         return "LIVE"
 
     def _update_status_live(self):
-        self._update_display_paused_notice()
         state_key = self._live_status_key()
         text, color = STATUS_STYLES[state_key]
         self._status_label.setText(text)
@@ -1960,12 +2022,24 @@ class HushApp(QMainWindow):
 
         # Status bar
         conn = "Connected" if self._server.extension.connected else "Disconnected"
-        model = self._model_name or "none"
+        model = self._model_summary or "none"
         phone = self._remote_status_text()
         self._statusbar.showMessage(
             f"Extension: {conn}  \u00b7  "
             f"Frames: {len(self._history)}  \u00b7  Model: {model}{phone}"
+            f"{self._correction_status_text()}"
         )
+
+    def _correction_status_text(self) -> str:
+        """Status-bar suffix: training progress or result, and the last correction."""
+        parts = []
+        if self._training.state != TRAINING_IDLE:
+            parts.append(self._training.text)
+        if self._last_correction is not None:
+            n = len(self._last_correction.frames)
+            parts.append(f"Marked {n} frame{'' if n == 1 else 's'} as "
+                         f"{self._last_correction.label} \u00b7 Ctrl+Z to undo")
+        return "".join(f"  \u00b7  {p}" for p in parts)
 
     def _update_status_bulk(self):
         if not self._server.extension.connected:

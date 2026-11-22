@@ -101,6 +101,12 @@ unmuting automatically.
   new frames have arrived. Press `Esc` to clear the selection and catch up.
 - Frames stay selected after you label them, so you can check the result.
   `Ctrl+Z` undoes the last correction.
+- The bar under the header has the same corrections as the phone remote:
+  **Wrong mute** (`W`) unmutes and marks the frames behind the last mute as
+  content; **Missed ad** (`M`) mutes now, and becomes **Ad over** (`M`) while
+  the ad plays; **Retrain** trains a new model with your corrections and
+  switches to it. The status bar shows the last correction, training
+  progress, and the active model's AUC.
 
 ### Phone remote
 
@@ -246,6 +252,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-361 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+369 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

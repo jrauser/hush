@@ -12,7 +12,7 @@ Shipped: features 01–07 and 09. The working system is the v2 Chrome extension 
 
 See `README.md` for how to use it.
 
-Feature 08 (the same corrections in the desktop's Monitor mode, plus a live grid that holds still while frames are selected) is in progress on the `desktop-corrections` branch. Phase 1 is done: the live grid holds still while frames are selected, the selection survives relabeling, and Ctrl+Z undoes corrections in Monitor mode. Phases 2–3 (the controls bar and shortcuts, then bracketing in the grid) haven't started.
+Feature 08 (the same corrections in the desktop's Monitor mode, plus a live grid that holds still while frames are selected) is in progress on the `desktop-corrections` branch. Phases 1–2 are done: the live grid holds still while frames are selected, the selection survives relabeling, Ctrl+Z undoes corrections in Monitor mode, and a Monitor controls bar has Wrong mute (W), Missed ad / Ad over (M) and Retrain, with status-bar feedback. Phase 3 (marking a missed ad from the desktop grid) hasn't started. Until it lands, a missed-ad range started on the desktop can only be marked from the phone. Phase 2 passes its tests but hasn't been verified in the real app yet.
 
 ## Feature index
 
