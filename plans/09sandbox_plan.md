@@ -195,7 +195,7 @@ At the end of Phase 1 the sandbox works with fixed defaults: content frames, pre
 
 1. Phase 1. Commit, then run `--sandbox` and check the frames, a forced mute, and that the title and log show `/tmp/hush_sandbox_…`.
 2. Phase 2. Commit, then verify in the real app: wrong mute, missed ad and retrain, all driven from the bar. Merge to `main` only after that (per `CLAUDE.md`).
-3. Bring `desktop-corrections` up to date with `main` (merge or rebase; I'd merge, since that branch is already pushed), then verify 08 with the sandbox.
+3. Bring `desktop-corrections` up to date with `main`, then verify 08 with the sandbox. (Done by rebasing: the branch was never pushed, so rewriting its two commits was safe and keeps history linear.)
 
 After each phase: ruff, the full test suite (`.venv/bin/python -m pytest`, not `uv run`), `09sandbox_notes.md`, `README.md` and `STATUS.md`.
 
