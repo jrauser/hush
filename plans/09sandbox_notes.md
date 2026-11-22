@@ -91,3 +91,11 @@ Other packages, such as torch and numpy, stay at the versions the sync installed
 ## Verified and merged (2026-11-21)
 
 Tried in the real app: the bar, forced mutes and the corrections all work. One surprise: selecting a frame doesn't freeze the grid. That's expected, because freezing is feature 08 Phase 1 and lives on `desktop-corrections`, which `main` doesn't have yet. Merged `sandbox` into `main`.
+
+## Emoji frames (2026-11-21, on `desktop-corrections`)
+
+Reading "true: content / predicted: ad" on every thumbnail was tiring, and the prediction was redundant: the border color already shows it. Each frame now shows its number on the left and a picture of the true label on the right: ⚾ content, 🤑 ad, a drawn gray square for neither (Unicode has no gray square emoji). The bar's True buttons carry the same pictures as icons.
+
+- Pillow draws color emoji from a bitmap font at its one native size (Apple Color Emoji: 160 px, Noto Color Emoji: 109), so `truth_tile` draws at that size and scales. `EMOJI_FONTS` lists the macOS, Windows and Linux fonts; without one, the tile writes the label instead and logs a warning.
+- `render_frame(number, truth)` dropped the prediction argument.
+- Done on `desktop-corrections` while verifying 08, so it reaches `main` with 08.

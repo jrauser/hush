@@ -90,6 +90,7 @@ REMOTE_STATUS_NOT_MONITORING = "NOT MONITORING"
 RETRAIN_NOTES = "Retrained from Hush's Retrain button"
 MISSED_AD_BUTTON_TEXT = "Missed ad (M)"
 AD_OVER_BUTTON_TEXT = "Ad over (M)"
+MISSED_AD_CONTEXT_FRAMES = 4  # shown before a missed ad's start when the grid holds still
 TRAIN_STAGE_TEXT = {"extracting": "extracting features", "training": "cross-validating"}
 SLIDE_DURATION_MS = 300
 DEFAULT_MONITOR_INTERVAL = 2.0
@@ -128,6 +129,10 @@ class SignalBridge(QObject):
     override_received = pyqtSignal(bool)      # muted
     connection_changed = pyqtSignal(bool)     # connected
     remote_command = pyqtSignal(str, dict)    # phone remote: command name, args
+
+
+def _plural(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
 
 
 def _signed(n: Optional[int]) -> str:
@@ -365,6 +370,7 @@ class HushApp(QMainWindow):
         self._corrected_mute_id: Optional[str] = None  # last episode Wrong mute fixed
         self._missed_ad: Optional[MissedAdRange] = None
         self._missed_ad_muted = False  # did the open missed-ad range mute the tab?
+        self._scroll_to_missed_ad_start = False  # once, when the grid holds a finished ad
         self._train_worker: Optional[TrainWorker] = None
         self._training = RemoteTraining()
         self._model_summary = ""  # active model's name and AUC, set on load
@@ -718,7 +724,9 @@ class HushApp(QMainWindow):
         key = event.text().lower()
         label_map = {"a": "ad", "c": "content", "n": "neither", "x": "ignore"}
 
-        if key in label_map and self._sel.count() > 0:
+        if key in label_map and self._mode == MODE_LIVE and self._missed_ad is not None:
+            self._on_label_key_while_bracketing(label_map[key])
+        elif key in label_map and self._sel.count() > 0:
             self._relabel_selected(label_map[key])
         elif key == "w" and self._mode == MODE_LIVE:
             self._run_correction(self._fix_wrong_mute)
@@ -729,6 +737,8 @@ class HushApp(QMainWindow):
         elif key == "z":
             self._open_zoom_for_last_clicked()
         elif event.key() == Qt.Key.Key_Escape:
+            if self._mode == MODE_LIVE and self._missed_ad is not None:
+                self._run_correction(self._cancel_missed_ad)
             self._sel.clear()
             self._render_grid()
         elif event.key() == Qt.Key.Key_Left and self._mode == MODE_BULK:
@@ -740,6 +750,15 @@ class HushApp(QMainWindow):
             self._select_all_visible()
         else:
             super().keyPressEvent(event)
+
+    def _on_label_key_while_bracketing(self, label: str):
+        """A marks the missed ad; any other label relabels the selection, then
+        abandons the range."""
+        if label == "ad":
+            self._run_correction(self._mark_missed_ad)
+        else:
+            self._relabel_selected(label)
+            self._run_correction(self._cancel_missed_ad)
 
     def _select_all_visible(self):
         keys = self._visible_keys()
@@ -1047,6 +1066,8 @@ class HushApp(QMainWindow):
         elif result.fsm_action == "unmute":
             self._server.unmute()
 
+        if self._missed_ad_playing():
+            self._select_missed_ad()  # the new frame joins the range
         self._render_grid()
         self._update_status()
 
@@ -1215,13 +1236,34 @@ class HushApp(QMainWindow):
         return result.frame_id if self._mode == MODE_LIVE else result.path
 
     def _on_selection_changed(self):
-        """Hold the live grid still while anything is selected."""
-        if self._mode == MODE_LIVE and self._sel.count() > 0:
-            self._live_display.freeze(self._history, self._live_frame_count)
-        elif self._live_display.frozen:
+        self._sync_live_display()
+        self._update_live_controls()
+
+    def _sync_live_display(self):
+        """Hold the live grid still while anything is selected, so clicks land.
+
+        The exception is a missed ad that's still playing: its range grows
+        with every frame, so the grid keeps running to show it. When the ad
+        is over the grid holds still with the whole range in view.
+        """
+        hold = (self._mode == MODE_LIVE and self._sel.count() > 0
+                and not self._missed_ad_playing())
+        if hold and not self._live_display.frozen:
+            self._live_display.freeze(self._history, self._live_frame_count,
+                                      at_least=self._frames_to_hold())
+            if self._missed_ad is not None:
+                self._select_missed_ad()  # now that its older frames are on screen
+                self._scroll_to_missed_ad_start = True
+        elif not hold and self._live_display.frozen:
             self._live_display.thaw()
             self._prev_n_placeholders = -1  # redraw cleanly, without a slide
-        self._update_live_controls()
+
+    def _frames_to_hold(self) -> int:
+        """Enough of the newest frames to show the whole missed ad and a little before it."""
+        if self._missed_ad is None:
+            return 0
+        start, _ = self._missed_ad.bounds(self._history)
+        return len(self._history) - start + MISSED_AD_CONTEXT_FRAMES
 
     def _update_live_controls(self):
         """Show the Monitor controls bar and keep its buttons in step with the app."""
@@ -1233,29 +1275,39 @@ class HushApp(QMainWindow):
         self._wrong_mute_btn.setEnabled(
             monitoring and self._uncorrected_mute_episode() is not None)
         rng = self._missed_ad
-        self._missed_ad_btn.setText(
-            AD_OVER_BUTTON_TEXT if rng is not None and rng.is_open else MISSED_AD_BUTTON_TEXT)
+        playing = self._missed_ad_playing()
+        self._missed_ad_btn.setText(AD_OVER_BUTTON_TEXT if playing else MISSED_AD_BUTTON_TEXT)
         self._missed_ad_btn.setEnabled(
-            monitoring and bool(self._history) and (rng is None or rng.is_open))
+            monitoring and bool(self._history) and (rng is None or playing))
         self._retrain_btn.setEnabled(
             monitoring and self._training.state != TRAINING_RUNNING)
 
         frozen = self._live_display.frozen
-        self._paused_label.setVisible(frozen)
-        if frozen:
+        self._paused_label.setVisible(frozen or rng is not None)
+        if rng is not None:
+            self._paused_label.setText(self._missed_ad_notice())
+        elif frozen:
             n_new = self._live_display.new_since_freeze(self._history)
             self._paused_label.setText(
-                f"Display paused \u00b7 {n_new} new frame{'' if n_new == 1 else 's'}"
-                f" \u00b7 Esc to resume"
-            )
+                f"Display paused \u00b7 {_plural(n_new, 'new frame')} \u00b7 Esc to resume")
+
+    def _missed_ad_notice(self) -> str:
+        n_frames = _plural(len(self._missed_ad.frames(self._history)), "frame")
+        if self._missed_ad_playing():
+            return f"Missed ad \u00b7 {n_frames} \u00b7 M when it's over \u00b7 Esc to cancel"
+        return (f"Missed ad \u00b7 {n_frames} \u00b7 click to move an edge"
+                f" \u00b7 A to mark \u00b7 Esc to cancel")
 
     def _on_missed_ad_key(self):
         """M / the Missed ad button: start a range, or end the one that's playing."""
-        rng = self._missed_ad
-        if rng is None:
+        if self._missed_ad is None:
             self._run_correction(self._start_missed_ad)
-        elif rng.is_open:
+        elif self._missed_ad_playing():
             self._run_correction(self._end_missed_ad)
+
+    def _missed_ad_playing(self) -> bool:
+        """A missed-ad range whose end still follows the newest frame."""
+        return self._missed_ad is not None and self._missed_ad.is_open
 
     def _visible_keys(self) -> list[str]:
         """Return ordered list of selection keys for currently visible items."""
@@ -1370,7 +1422,7 @@ class HushApp(QMainWindow):
         )
         self._prev_n_placeholders = n_placeholders
 
-        n_rows = max(1, total_cells // n_cols)
+        n_rows = max(1, math.ceil(total_cells / n_cols))
         self._grid_surface.setMinimumHeight(
             GRID_MARGIN * 2 + n_rows * CELL_H
         )
@@ -1409,6 +1461,21 @@ class HushApp(QMainWindow):
             widget.show()
             self._grid_children.append(widget)
 
+        if self._scroll_to_missed_ad_start:
+            self._scroll_to_missed_ad_start = False
+            # After layout settles, so the scroll area knows the grid's new height.
+            QTimer.singleShot(0, self._show_missed_ad_start)
+
+    def _show_missed_ad_start(self):
+        """Scroll the held grid so a long missed ad's start (its oldest frame) is in view."""
+        if self._missed_ad is None:
+            return
+        start_id = self._missed_ad.frames(self._history)[0].frame_id
+        for widget in self._grid_children:
+            if isinstance(widget, FrameThumb) and widget.result.frame_id == start_id:
+                self._scroll_area.ensureWidgetVisible(widget)
+                return
+
     def _render_bulk_capturing_grid(self):
         """Bulk Capture while capturing: same fill-right-to-left as live mode.
 
@@ -1441,7 +1508,7 @@ class HushApp(QMainWindow):
         )
         self._prev_n_placeholders = n_placeholders
 
-        n_rows = max(1, total_cells // n_cols)
+        n_rows = max(1, math.ceil(total_cells / n_cols))
         self._grid_surface.setMinimumHeight(
             GRID_MARGIN * 2 + n_rows * CELL_H
         )
@@ -1531,9 +1598,28 @@ class HushApp(QMainWindow):
     # ── Thumbnail click handling ──────────────────────────────────────────────
 
     def _on_thumb_clicked(self, idx: int, shift: bool):
-        keys = self._visible_keys()
-        self._sel.click(idx, keys, shift=shift)
+        if self._mode == MODE_LIVE and self._missed_ad is not None:
+            self._move_missed_ad_edge(self._visible_items()[idx])
+        else:
+            self._sel.click(idx, self._visible_keys(), shift=shift)
         self._render_grid()
+
+    def _move_missed_ad_edge(self, frame: FrameResult):
+        """During a missed ad, a click moves the range's nearer edge to that frame."""
+        try:
+            self._missed_ad.move_nearer_edge(self._history, frame.frame_id)
+        except ValueError:
+            logger.info("Ignoring a click on frame %s: it has left the history",
+                        frame.frame_id)
+            return
+        self._select_missed_ad()
+        self._update_status()  # the phone shows the new edges
+
+    def _select_missed_ad(self):
+        """Select exactly the missed-ad range's frames that the grid shows."""
+        shown = set(self._visible_keys())
+        self._sel.replace(
+            f.frame_id for f in self._missed_ad.frames(self._history) if f.frame_id in shown)
 
     # ── Relabeling ────────────────────────────────────────────────────────────
 
@@ -1553,6 +1639,7 @@ class HushApp(QMainWindow):
         selected = self._sel.selected
         frames = [r for r in self._history if r.frame_id in selected]
         self._last_correction = self._pipeline.relabel_frames(frames, label)
+        self._sel.clear()  # labeling is done with these frames: the grid catches up
         self._render_grid()
         self._update_status()
 
@@ -1795,7 +1882,13 @@ class HushApp(QMainWindow):
         if self._mode != MODE_LIVE or not self._pipeline:
             logger.info("Ignoring %s: not monitoring", getattr(action, "__name__", action))
             return False
+        had_missed_ad = self._missed_ad is not None
         action(**args)
+        if self._missed_ad is not None:
+            self._select_missed_ad()  # the desktop mirrors the range, whoever moved it
+        elif had_missed_ad:
+            self._sel.clear()  # marked or cancelled, here or on the phone
+        self._sync_live_display()  # e.g. Ad over: the grid now holds still
         self._render_grid()
         self._update_status()
         return True
@@ -1857,10 +1950,11 @@ class HushApp(QMainWindow):
                     self._missed_ad.guess_method, end - start)
 
     def _end_missed_ad(self):
-        if self._missed_ad is None or not self._missed_ad.is_open:
+        """The ad is over: fix the range's end if it's still moving, and unmute."""
+        if self._missed_ad is None:
             return
-        self._missed_ad.close(self._history)
-        self._unmute_after_missed_ad()
+        self._missed_ad.close(self._history)  # no-op once the end is pinned
+        self._unmute_after_missed_ad()        # no-op unless Missed ad muted
 
     def _nudge_missed_ad(self, edge: str, delta: int):
         if self._missed_ad is not None:
@@ -1870,8 +1964,7 @@ class HushApp(QMainWindow):
         if self._missed_ad is None:
             return
         rng = self._missed_ad
-        if rng.is_open:
-            self._end_missed_ad()
+        self._end_missed_ad()
         frames = rng.frames(self._history)
         self._last_correction = self._pipeline.relabel_frames(frames, "ad")
         logger.info(
@@ -1883,8 +1976,7 @@ class HushApp(QMainWindow):
     def _cancel_missed_ad(self):
         if self._missed_ad is None:
             return
-        if self._missed_ad.is_open:
-            self._unmute_after_missed_ad()
+        self._unmute_after_missed_ad()
         self._missed_ad = None
         logger.info("Missed ad: range cancelled")
 
@@ -2037,7 +2129,7 @@ class HushApp(QMainWindow):
             parts.append(self._training.text)
         if self._last_correction is not None:
             n = len(self._last_correction.frames)
-            parts.append(f"Marked {n} frame{'' if n == 1 else 's'} as "
+            parts.append(f"Marked {_plural(n, 'frame')} as "
                          f"{self._last_correction.label} \u00b7 Ctrl+Z to undo")
         return "".join(f"  \u00b7  {p}" for p in parts)
 

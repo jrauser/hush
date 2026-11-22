@@ -12,7 +12,7 @@ Shipped: features 01–07 and 09. The working system is the v2 Chrome extension 
 
 See `README.md` for how to use it.
 
-Feature 08 (the same corrections in the desktop's Monitor mode, plus a live grid that holds still while frames are selected) is in progress on the `desktop-corrections` branch. Phases 1–2 are done: the live grid holds still while frames are selected, the selection survives relabeling, Ctrl+Z undoes corrections in Monitor mode, and a Monitor controls bar has Wrong mute (W), Missed ad / Ad over (M) and Retrain, with status-bar feedback. Phase 3 (marking a missed ad from the desktop grid) hasn't started. Until it lands, a missed-ad range started on the desktop can only be marked from the phone. Phase 2 passes its tests but hasn't been verified in the real app yet.
+Feature 08 (the same corrections in the desktop's Monitor mode, plus a live grid that holds still while frames are selected) is in progress on the `desktop-corrections` branch. All three phases are built: the live grid holds still while frames are selected, labeling releases the selection, Ctrl+Z undoes corrections in Monitor mode, a Monitor controls bar has Wrong mute (W), Missed ad / Ad over (M) and Retrain with status-bar feedback, and a missed ad is bracketed in the grid (revised after a first sandbox trial: the range grows on a running grid, and clicks move its nearer edge). Phase 1 was verified on a live stream and all three phases in the sandbox, including the phone remote alongside the desktop. The branch is pushed; before merging to `main`, check Phases 2–3 on a live stream (M, Ad over, Ctrl+Z; the controls bar) and that Training Data mode keeps the selection after labeling.
 
 ## Feature index
 
@@ -42,7 +42,7 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - `src/hush/corrections.py`: pure logic for correcting the monitor. Finds the frames behind the last mute, and guesses where a missed ad started.
 - `src/hush/remote_server.py`, `remote_page.html`: the phone remote, a separate opt-in FastAPI server on the LAN. Turn it on with Settings → Phone remote (off by default; default port 5150; takes effect immediately) or `--remote-port`.
 - `src/hush/mute_fsm.py`: the mute state machine (pure logic).
-- `src/hush/sandbox.py`: sandbox mode (`--sandbox`). `SyntheticSource` stands in for `HushServer` and makes text frames on a timer; `SandboxPaths` and `check_sandbox_paths` keep every write inside `/tmp/hush_sandbox_*`.
+- `src/hush/sandbox.py`: sandbox mode (`--sandbox`). `SyntheticSource` stands in for `HushServer` and makes frames on a timer (frame number plus an emoji for the true label); `SandboxPaths` and `check_sandbox_paths` keep every write inside `/tmp/hush_sandbox_*`.
 - `src/hush/train.py`, `train_worker.py`, `train_dialog.py`, `model_browser.py`: training and model management. `TrainWorker` runs training off the GUI thread for both the Train dialog and the phone's Retrain.
 - `src/hush/label_store.py`: SQLite layer over `hush.db` (frames, labels, cached features, training runs, settings).
 - `screenshots/`: labeled frames. `models/`: trained bundles. Both are gitignored.

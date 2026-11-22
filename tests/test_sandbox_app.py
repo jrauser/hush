@@ -210,6 +210,10 @@ class TestSandboxBar:
         app._sandbox_bar.truth_buttons["neither"].click()
         assert app._sandbox_controls.truth == "neither"
 
+    def test_true_buttons_show_the_frames_picture(self, make_sandbox_app):
+        app = make_sandbox_app()
+        assert all(not b.icon().isNull() for b in app._sandbox_bar.truth_buttons.values())
+
     def test_mute_indicator_follows_hush(self, make_sandbox_app):
         app = make_sandbox_app()
         assert app._sandbox_bar.mute_label.text() == SOUND_ON_TEXT

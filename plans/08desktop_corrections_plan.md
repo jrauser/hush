@@ -1,6 +1,6 @@
 # Desktop Corrections — Plan
 
-**Status:** IN PROGRESS. Phases 1–2 complete.
+**Status:** IN PROGRESS. Phases 1–3 built and verified in the sandbox (Phase 1 also on a live stream); awaiting a live-stream check of Phases 2–3 before merging to `main`.
 
 ---
 
@@ -32,6 +32,8 @@ This phase stands alone and is useful even without the rest.
 - Every `is_selected(result.path)`, `deselect(…path)`, `_visible_keys()` and zoom-sync call goes through `_sel_key`. That's about eight call sites in `v2app.py`.
 
 ### Keep the selection after relabeling
+
+> **Changed after Phase 2 verification:** in Monitor mode, labeling now releases the selection, so the grid catches up. See the notes. Training Data mode still keeps it.
 
 - `_relabel_selected_live` and `_relabel_selected_bulk` stop calling `self._sel.clear()`.
 - In Training Data mode, a filter can hide frames you just relabeled (for example "Unlabeled"). After `_apply_bulk_filter`, the selection is pruned to the keys still visible, using a new `SelectionManager.retain(keys)`. That way the next keypress can never relabel frames you can't see.
@@ -130,6 +132,8 @@ The bar's enabled state is updated in `_update_status_live()`, the same place th
 
 ## Phase 3 — Missed-ad bracketing in the grid
 
+> **Revised after trying it in the sandbox (2026-11-21).** The first version froze the grid as soon as M selected the range, so you couldn't see the range grow while the ad played, and A then marked frames you'd never seen. Shift-click editing of a span was also awkward: trimming the start meant clicking frames off one at a time. The revision below ("Phase 3 revision") replaces the parts of this section it contradicts; the original is kept for the record.
+
 ### The range and the selection stay in step
 
 The missed-ad range is shared with the phone, so it stays the single source of truth. While a range is open, the desktop selection mirrors it:
@@ -162,6 +166,16 @@ The missed-ad range is shared with the phone, so it stays the single source of t
   - C cancels the range and relabels;
   - Esc cancels and unmutes;
   - Ad over after a desktop span edit still unmutes.
+
+### Phase 3 revision
+
+- **While the ad plays, the grid keeps running.** M opens the range and selects its frames, but the grid doesn't freeze. Each new frame joins the selection as it arrives. The rule from Phase 1 becomes: hold the grid still while anything is selected, *except while a missed ad's end is still following the newest frame*. `HushApp._sync_live_display()` applies the rule; it runs on every selection change and after every correction.
+- **Ad over holds the grid still with the whole range in view.** `LiveDisplay.freeze` takes `at_least`, so the held view can be longer than the usual 40 frames: the range plus `MISSED_AD_CONTEXT_FRAMES` (4) before it. The grid scrolls so the range's start is visible.
+- **A click moves the nearer edge.** `MissedAdRange.move_nearer_edge(history, frame_id)` replaces `set_span`: a click inside the range trims it, a click outside stretches it, a tie moves the start, and while the range is open only the start moves (the end follows the newest frame). Shift makes no difference. There is no generic selection editing during a missed ad.
+- **No Mark ad button.** A is the label key it always is; during a missed ad it marks the range, which is the selection. The bar is back to Wrong mute, Missed ad / Ad over, and Retrain.
+- **The notice** says "Missed ad · N frames · M when it's over · Esc to cancel" while the ad plays, and "… click to move an edge · A to mark · Esc to cancel" after Ad over.
+- **Labeling releases the selection** in Monitor mode, and so does a missed ad ending (marked or cancelled, on either device). C/N/X during a missed ad relabel the selection, then cancel the range.
+- `_missed_ad_playing()` is again just "the range is open": nothing but Ad over can pin the end now.
 
 ---
 

@@ -271,3 +271,72 @@ class TestMissedAdRange:
     def test_empty_history_rejected(self):
         with pytest.raises(ValueError):
             MissedAdRange([], INTERVAL_S)
+
+
+def _closed_range(history, start, end):
+    rng = MissedAdRange(history, INTERVAL_S)
+    rng.close(history)
+    rng.start_id, rng.end_id = history[start].frame_id, history[end].frame_id
+    return rng
+
+
+class TestMoveNearerEdge:
+    def test_while_open_only_the_start_moves(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        rng.move_nearer_edge(history, history[18].frame_id)  # nearer the end
+        assert rng.bounds(history) == (18, 19)
+        assert rng.is_open
+
+    def test_while_open_the_start_can_move_back(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        rng.move_nearer_edge(history, history[10].frame_id)
+        assert rng.bounds(history) == (10, 19)
+
+    def test_click_inside_near_the_start_trims_it(self):
+        history = _uniform_history(20)
+        rng = _closed_range(history, 4, 16)
+        rng.move_nearer_edge(history, history[7].frame_id)
+        assert rng.bounds(history) == (7, 16)
+
+    def test_click_inside_near_the_end_trims_it(self):
+        history = _uniform_history(20)
+        rng = _closed_range(history, 4, 16)
+        rng.move_nearer_edge(history, history[13].frame_id)
+        assert rng.bounds(history) == (4, 13)
+
+    def test_click_outside_stretches_the_nearer_edge(self):
+        history = _uniform_history(20)
+        rng = _closed_range(history, 4, 16)
+        rng.move_nearer_edge(history, history[1].frame_id)
+        assert rng.bounds(history) == (1, 16)
+        rng.move_nearer_edge(history, history[18].frame_id)
+        assert rng.bounds(history) == (1, 18)
+
+    def test_a_tie_moves_the_start(self):
+        history = _uniform_history(20)
+        rng = _closed_range(history, 4, 16)
+        rng.move_nearer_edge(history, history[10].frame_id)
+        assert rng.bounds(history) == (10, 16)
+
+    def test_a_one_frame_range_moves_bodily(self):
+        history = _uniform_history(20)
+        rng = _closed_range(history, 5, 5)
+        rng.move_nearer_edge(history, history[9].frame_id)
+        assert rng.bounds(history) == (9, 9)
+        rng.move_nearer_edge(history, history[2].frame_id)
+        assert rng.bounds(history) == (2, 9)
+
+    def test_rejects_a_frame_no_longer_in_history(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        gone = history.pop(0)
+        with pytest.raises(ValueError, match=gone.frame_id):
+            rng.move_nearer_edge(history, gone.frame_id)
+
+    def test_keeps_the_guess_for_logging(self):
+        history = _uniform_history(20)
+        rng = MissedAdRange(history, INTERVAL_S)
+        rng.move_nearer_edge(history, history[12].frame_id)
+        assert rng.start_moved_by(history) == 12 - 15

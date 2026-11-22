@@ -99,14 +99,22 @@ unmuting automatically.
 - While anything is selected, the grid holds still so frames don't move out
   from under you. Monitoring and muting carry on, and a bar shows how many
   new frames have arrived. Press `Esc` to clear the selection and catch up.
-- Frames stay selected after you label them, so you can check the result.
-  `Ctrl+Z` undoes the last correction.
+- Labeling releases the selection and the grid catches up. `Ctrl+Z` undoes
+  the last correction.
 - The bar under the header has the same corrections as the phone remote:
   **Wrong mute** (`W`) unmutes and marks the frames behind the last mute as
   content; **Missed ad** (`M`) mutes now, and becomes **Ad over** (`M`) while
   the ad plays; **Retrain** trains a new model with your corrections and
   switches to it. The status bar shows the last correction, training
   progress, and the active model's AUC.
+- **Marking a missed ad:** after `M`, the frames Hush guesses are the ad are
+  highlighted, and each new frame joins them while the ad plays. Clicking a
+  frame moves the start there. Press `M` (**Ad over**) when it ends: Hush
+  unmutes and the grid holds still with the whole ad in view. Click a frame to
+  move the nearer edge of the range to it, then press `A` to label it as ad.
+  `C`/`N`/`X` label the highlighted frames that way instead, and `Esc` cancels
+  and unmutes. The range is shared with the phone, so you can start it on one
+  and finish on the other.
 
 ### Phone remote
 
@@ -160,10 +168,11 @@ correction usually gets the model to the point where it rarely makes mistakes.
 ```
 
 `--sandbox` is for trying the app without a game or your real data. Hush makes
-its own frames, text that says what each frame is and what the model "predicts",
-instead of taking them from the extension. An orange bar across the top sets
-both: **True** (what the next frames really are) and **Predicted** (what the
-model will say). For example, true content with predicted ad makes Hush mute by
+its own frames instead of taking them from the extension. Each shows its number
+and a picture of what it really is: ⚾ content, 🤑 ad, or a gray square for
+neither. An orange bar across the top sets **True** (what the next frames
+really are) and **Predicted** (what the model will say, shown as usual by the
+frame's border color). For example, true content with predicted ad makes Hush mute by
 mistake within two frames, ready for Wrong mute; true ad with predicted content
 is a missed ad. There's no tab to silence, so the bar also shows 🔇 Muted or
 🔊 Sound on. Setting the monitoring interval to 0.5 s in Settings speeds things up.
@@ -252,6 +261,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-369 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+400 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

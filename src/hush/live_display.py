@@ -34,10 +34,14 @@ class LiveDisplay:
             return list(self._frozen)
         return self._newest(history)
 
-    def freeze(self, history: Sequence[FrameResult], frame_count: int):
-        """Hold the currently visible frames. No-op if already frozen."""
+    def freeze(self, history: Sequence[FrameResult], frame_count: int, at_least: int = 0):
+        """Hold the currently visible frames. No-op if already frozen.
+
+        `at_least` shows more than the usual number of newest frames, for
+        example to fit a whole missed ad.
+        """
         if self._frozen is None:
-            self._frozen = tuple(self._newest(history))
+            self._frozen = tuple(self._newest(history, max(self._size, at_least)))
             self._frame_count_at_freeze = frame_count
 
     def thaw(self):
@@ -61,5 +65,6 @@ class LiveDisplay:
         """True if `frame` is on the frozen display; it can't be shown once it's gone."""
         return self._frozen is not None and any(f is frame for f in self._frozen)
 
-    def _newest(self, history: Sequence[FrameResult]) -> list[FrameResult]:
-        return list(reversed(history))[:self._size]
+    def _newest(self, history: Sequence[FrameResult],
+                count: Optional[int] = None) -> list[FrameResult]:
+        return list(reversed(history))[:count or self._size]

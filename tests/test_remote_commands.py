@@ -69,6 +69,9 @@ class FakeApp:
         self._load_model = MagicMock()
         self._publish_remote = MagicMock()
         self._render_grid = MagicMock()
+        self._select_missed_ad = MagicMock()  # no desktop grid here
+        self._sel = MagicMock()
+        self._sync_live_display = MagicMock()
         self._update_status = MagicMock()
         self._toggle_pause_live = MagicMock()
 

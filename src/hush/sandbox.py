@@ -3,8 +3,9 @@
 `python -m hush.v2app --sandbox` swaps out the two ends of the system:
 
 * Frames come from a `SyntheticSource` instead of the Chrome extension.
-  Each one is text on a plain background saying what it really is and what
-  the "model" says about it, both set from the sandbox controls.
+  Each one shows its number and a picture of what it really is (set from
+  the sandbox controls). What the "model" says shows as usual, in the
+  grid's border colors.
 * The database, screenshots and trained models live in a fresh directory
   under /tmp. Hush never deletes it; the OS clears /tmp on its own.
 
@@ -21,7 +22,8 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QSize, Qt, QTimer
+from PyQt6.QtGui import QIcon, QPixmap
 from PyQt6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QRadioButton, QWidget
 
 from hush.frame_pipeline import LABEL_NAMES
@@ -37,11 +39,24 @@ SANDBOX_DIR_PREFIX = "hush_sandbox_"
 DEFAULT_LABEL = "content"
 FRAME_SIZE = (640, 360)        # a typical extension capture
 MARGIN = 24
-LINE_SPACING = 1.15
-WIDEST_LINE = "predicted: neither"  # the longest line a frame can show
+WIDEST_NUMBER = "#9999"        # the number fills the left half of the frame
 BACKGROUND = (40, 40, 40)
 TEXT_COLOR = (235, 235, 235)
 JPEG_QUALITY = 85
+
+# The true label is a picture you recognize at a glance. There's no gray
+# square emoji, so "neither" is drawn.
+TRUTH_EMOJI = {"content": "\u26be", "ad": "\U0001F911"}  # baseball, money-mouth face
+NEITHER_COLOR = (128, 128, 128)
+NEITHER_CORNER_FRACTION = 0.12
+# Color emoji fonts to try, each with a size it can draw at (bitmap emoji
+# fonts have exactly one). Without any, the label is written out instead.
+EMOJI_FONTS = (
+    ("/System/Library/Fonts/Apple Color Emoji.ttc", 160),
+    ("C:/Windows/Fonts/seguiemj.ttf", 160),
+    ("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", 109),
+)
+BAR_ICON_SIZE = 20
 
 BAR_STYLE = "background: #f39c12; color: #1a1a1a;"
 MUTED_TEXT = "\U0001F507 Muted"
@@ -100,34 +115,74 @@ class SandboxControls:
     predicted: str = DEFAULT_LABEL
 
 
-def _frame_lines(number: int, truth: str, predicted: str) -> list[str]:
-    return [f"#{number}", f"true: {truth}", f"predicted: {predicted}"]
+TILE_SIZE = FRAME_SIZE[1] - 2 * MARGIN  # the truth picture is a square
 
 
 @functools.cache
-def _frame_font() -> ImageFont.FreeTypeFont:
-    """The largest font whose text still fits the frame, so thumbnails stay readable."""
-    width, height = FRAME_SIZE
-    n_lines = len(_frame_lines(0, "", ""))
-    size = int((height - 2 * MARGIN) / (n_lines * LINE_SPACING))
-    while ImageFont.load_default(size=size).getlength(WIDEST_LINE) > width - 2 * MARGIN:
+def _number_font() -> ImageFont.FreeTypeFont:
+    """The largest font that fits the widest frame number into the left half."""
+    half_width = FRAME_SIZE[0] // 2 - 2 * MARGIN
+    size = TILE_SIZE
+    while ImageFont.load_default(size=size).getlength(WIDEST_NUMBER) > half_width:
         size -= 1
     return ImageFont.load_default(size=size)
 
 
-def render_frame(number: int, truth: str, predicted: str) -> bytes:
-    """A JPEG showing the frame number, its true label and the forced prediction."""
+@functools.cache
+def _emoji_font() -> Optional[ImageFont.FreeTypeFont]:
+    for path, size in EMOJI_FONTS:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    logger.warning("Sandbox: no color emoji font found; frames show the label as text")
+    return None
+
+
+@functools.cache
+def truth_tile(label: str, size: int = TILE_SIZE) -> Image.Image:
+    """A square RGBA picture of a true label: an emoji, or a gray square for neither."""
+    if label == "neither":
+        tile = Image.new("RGBA", (size, size))
+        ImageDraw.Draw(tile).rounded_rectangle(
+            (0, 0, size - 1, size - 1), radius=round(size * NEITHER_CORNER_FRACTION),
+            fill=NEITHER_COLOR)
+        return tile
+    font = _emoji_font()
+    if font is None:
+        return _text_tile(label, size)
+    glyph = Image.new("RGBA", (font.size, font.size))
+    ImageDraw.Draw(glyph).text((0, 0), TRUTH_EMOJI[label], font=font, embedded_color=True)
+    return glyph.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _text_tile(label: str, size: int) -> Image.Image:
+    tile = Image.new("RGBA", (size, size))
+    font = ImageFont.load_default(size=size // len(label))
+    ImageDraw.Draw(tile).text((size / 2, size / 2), label, fill=TEXT_COLOR,
+                              font=font, anchor="mm")
+    return tile
+
+
+def render_frame(number: int, truth: str) -> bytes:
+    """A JPEG with the frame number on the left and its true label's picture on the right."""
     img = Image.new("RGB", FRAME_SIZE, BACKGROUND)
-    draw = ImageDraw.Draw(img)
-    font = _frame_font()
-    lines = _frame_lines(number, truth, predicted)
-    line_height = font.size * LINE_SPACING
-    top = (FRAME_SIZE[1] - line_height * len(lines)) / 2
-    for i, line in enumerate(lines):
-        draw.text((MARGIN, top + i * line_height), line, fill=TEXT_COLOR, font=font)
+    width, height = FRAME_SIZE
+    ImageDraw.Draw(img).text((width / 4, height / 2), f"#{number}", fill=TEXT_COLOR,
+                             font=_number_font(), anchor="mm")
+    tile = truth_tile(truth)
+    img.paste(tile, (width * 3 // 4 - TILE_SIZE // 2, MARGIN), tile)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=JPEG_QUALITY)
     return buf.getvalue()
+
+
+def _tile_icon(label: str) -> QIcon:
+    buf = io.BytesIO()
+    truth_tile(label, BAR_ICON_SIZE).save(buf, format="PNG")
+    pixmap = QPixmap()
+    pixmap.loadFromData(buf.getvalue())
+    return QIcon(pixmap)
 
 
 class SyntheticSource:
@@ -181,7 +236,7 @@ class SyntheticSource:
     def tick(self):
         """Make one frame from the current controls and deliver it."""
         self.frame_count += 1
-        image = render_frame(self.frame_count, self.controls.truth, self.controls.predicted)
+        image = render_frame(self.frame_count, self.controls.truth)
         self.on_frame(FrameData(image_bytes=image, timestamp="", tab_url="sandbox"))
 
 
@@ -205,6 +260,9 @@ class SandboxBar(QWidget):
         layout.addWidget(title)
         layout.addSpacing(24)
         self.truth_buttons = self._add_choice(layout, "True:", "truth")
+        for label, button in self.truth_buttons.items():
+            button.setIcon(_tile_icon(label))  # matches the picture on the frames
+            button.setIconSize(QSize(BAR_ICON_SIZE, BAR_ICON_SIZE))
         layout.addSpacing(16)
         self.predicted_buttons = self._add_choice(layout, "Predicted:", "predicted")
         layout.addStretch(1)

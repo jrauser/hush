@@ -112,19 +112,20 @@ class TestFrozenDisplay:
         assert not app._live_display.frozen
 
 
-class TestStickySelection:
-    def test_relabel_keeps_selection_after_file_moves(self, make_app):
+class TestMonitorRelabel:
+    def test_relabel_releases_the_selection_and_resumes(self, make_app):
         app = make_app()
         _feed(app, 3)
         frame = app._visible_items()[0]
         app._on_thumb_clicked(0, False)
+        assert app._live_display.frozen
 
         _press(app, Qt.Key.Key_C, "c")
 
         assert frame.user_label == "content"
         assert frame.path.startswith(app._pipeline.screenshot_dir)  # it moved
-        assert app._sel.is_selected(frame.frame_id)
-        assert app._live_display.frozen
+        assert app._sel.count() == 0
+        assert not app._live_display.frozen
 
     def test_ctrl_z_undoes_a_desktop_relabel(self, make_app):
         app = make_app()
@@ -263,3 +264,149 @@ class TestStatusBarFeedback:
         app._on_retrain_progress("extracting", 1, 4)
         app._update_status()
         assert "Training: extracting features 25%" in app._statusbar.currentMessage()
+
+
+# ── Missed-ad bracketing in the grid (08 Phase 3) ─────────────────────────────
+
+from hush.corrections import EDGE_START  # noqa: E402
+from hush.remote_server import CMD_MISSED_AD_NUDGE  # noqa: E402
+from hush.v2app import LIVE_DISPLAY_SIZE, MISSED_AD_CONTEXT_FRAMES  # noqa: E402
+
+N_CONTENT = 12
+
+
+def _bracketing_app(make_app):
+    """Content frames, then M: the guessed range is open and selected."""
+    app = make_app()
+    _feed_probs(app, CONTENT_PROBS, N_CONTENT)
+    _press(app, Qt.Key.Key_M, "m")
+    return app
+
+
+def _range_ids(app):
+    return {f.frame_id for f in app._missed_ad.frames(app._history)}
+
+
+def _ad_over_app(make_app, n_ad=5):
+    """A missed ad that played for `n_ad` frames, then Ad over."""
+    app = _bracketing_app(make_app)
+    _feed_probs(app, CONTENT_PROBS, n_ad)  # the model keeps missing it
+    _press(app, Qt.Key.Key_M, "m")
+    return app
+
+
+class TestBracketingWhileTheAdPlays:
+    def test_m_selects_the_guessed_range_and_the_grid_keeps_running(self, make_app):
+        app = _bracketing_app(make_app)
+        assert app._sel.selected == _range_ids(app)
+        assert app._sel.count() > 1
+        assert not app._live_display.frozen
+        assert "M when it's over" in app._paused_label.text()
+
+    def test_new_frames_join_the_range(self, make_app):
+        app = _bracketing_app(make_app)
+        n = app._sel.count()
+
+        _feed_probs(app, CONTENT_PROBS, 3)
+
+        assert app._sel.count() == n + 3
+        assert app._sel.selected == _range_ids(app)
+        assert app._history[-1].frame_id in app._sel.selected
+        assert not app._live_display.frozen
+
+    def test_a_click_moves_the_start_and_the_end_keeps_following(self, make_app):
+        app = _bracketing_app(make_app)
+        n = app._sel.count()
+        start_before = app._missed_ad.bounds(app._history)[0]
+
+        app._on_thumb_clicked(n, True)  # the frame just before the range; shift is ignored
+        _feed_probs(app, CONTENT_PROBS, 1)
+
+        assert app._missed_ad.bounds(app._history)[0] == start_before - 1
+        assert app._missed_ad.is_open
+        assert app._sel.count() == n + 2
+        assert not app._live_display.frozen
+
+    def test_a_phone_nudge_updates_the_selection(self, make_app):
+        app = _bracketing_app(make_app)
+        n = app._sel.count()
+
+        app._on_remote_command(CMD_MISSED_AD_NUDGE, {"edge": EDGE_START, "delta": -2})
+
+        assert app._sel.count() == n + 2
+        assert app._sel.selected == _range_ids(app)
+
+    def test_esc_cancels_unmutes_and_labels_nothing(self, make_app):
+        app = _bracketing_app(make_app)
+        app._server.mute.assert_called_once()
+
+        _press(app, Qt.Key.Key_Escape)
+
+        assert app._missed_ad is None
+        app._server.unmute.assert_called_once()
+        assert app._sel.count() == 0
+        assert not app._paused_label.isVisible()
+        assert not any(f.user_label for f in app._history)
+
+
+class TestBracketingAfterAdOver:
+    def test_ad_over_unmutes_and_holds_the_grid_still(self, make_app):
+        app = _ad_over_app(make_app)
+        app._server.unmute.assert_called_once()
+        assert app._live_display.frozen
+        assert app._sel.selected == _range_ids(app)
+        assert "A to mark" in app._paused_label.text()
+        assert app._missed_ad_btn.text() == "Missed ad (M)"
+        assert not app._missed_ad_btn.isEnabled()  # the range awaits marking
+
+    def test_a_long_ad_is_shown_whole_with_frames_before_it(self, make_app):
+        app = _ad_over_app(make_app, n_ad=LIVE_DISPLAY_SIZE + 10)
+        shown = app._visible_items()
+        assert len(shown) > LIVE_DISPLAY_SIZE
+        assert _range_ids(app) <= {f.frame_id for f in shown}
+        assert len(shown) == len(_range_ids(app)) + MISSED_AD_CONTEXT_FRAMES
+        assert app._sel.selected == _range_ids(app)
+
+    def test_a_click_near_the_start_trims_it(self, make_app):
+        app = _ad_over_app(make_app)
+        start, end = app._missed_ad.bounds(app._history)
+        shown = app._visible_items()  # newest first
+        second = next(i for i, f in enumerate(shown) if f is app._history[start + 1])
+
+        app._on_thumb_clicked(second, False)
+
+        assert app._missed_ad.bounds(app._history) == (start + 1, end)
+        assert app._sel.selected == _range_ids(app)
+        assert app._live_display.frozen
+
+    def test_a_marks_the_range_releases_the_grid_and_logs(self, make_app, caplog):
+        app = _ad_over_app(make_app)
+        marked = _range_ids(app)
+
+        with caplog.at_level("INFO"):
+            _press(app, Qt.Key.Key_A, "a")
+
+        assert app._missed_ad is None
+        assert {f.frame_id for f in app._history if f.user_label == "ad"} == marked
+        assert app._sel.count() == 0
+        assert not app._live_display.frozen
+        assert "Missed ad marked" in caplog.text
+
+    def test_c_relabels_the_selection_then_cancels(self, make_app):
+        app = _ad_over_app(make_app)
+        selected = set(app._sel.selected)
+
+        _press(app, Qt.Key.Key_C, "c")
+
+        assert app._missed_ad is None
+        assert {f.frame_id for f in app._history if f.user_label == "content"} == selected
+        assert app._sel.count() == 0
+        assert app._last_correction.label == "content"
+
+    def test_a_phone_cancel_releases_the_grid(self, make_app):
+        app = _ad_over_app(make_app)
+
+        app._run_correction(app._cancel_missed_ad)
+
+        assert app._sel.count() == 0
+        assert not app._live_display.frozen

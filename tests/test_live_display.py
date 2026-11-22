@@ -30,6 +30,20 @@ def test_freeze_holds_frames_while_history_grows():
     assert display.frame_count_at_freeze == 6
 
 
+def test_freeze_can_hold_more_than_the_usual_size():
+    history = _frames(10)
+    display = LiveDisplay(SIZE)
+    display.freeze(history, frame_count=10, at_least=7)
+    assert display.visible(history) == history[::-1][:7]
+
+
+def test_freeze_never_holds_fewer_than_the_usual_size():
+    history = _frames(10)
+    display = LiveDisplay(SIZE)
+    display.freeze(history, frame_count=10, at_least=2)
+    assert len(display.visible(history)) == SIZE
+
+
 def test_second_freeze_keeps_first_snapshot():
     history = _frames(6)
     display = LiveDisplay(SIZE)

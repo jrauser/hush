@@ -3,6 +3,7 @@
 import io
 import os
 import shutil
+from unittest.mock import patch
 
 import pytest
 from PIL import Image
@@ -12,10 +13,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from hush import sandbox  # noqa: E402
+from hush.frame_pipeline import LABEL_NAMES  # noqa: E402
 from hush.sandbox import (  # noqa: E402
-    FRAME_SIZE, LINE_SPACING, MARGIN, SANDBOX_DIR_PREFIX, WIDEST_LINE, SandboxControls,
-    SandboxPathError, SandboxPaths, SyntheticSource, _frame_font, check_sandbox_paths,
-    render_frame,
+    FRAME_SIZE, MARGIN, SANDBOX_DIR_PREFIX, TILE_SIZE, WIDEST_NUMBER, SandboxControls,
+    SandboxPathError, SandboxPaths, SyntheticSource, _number_font, _text_tile,
+    check_sandbox_paths, render_frame, truth_tile,
 )
 
 
@@ -94,13 +96,37 @@ class TestCheckSandboxPaths:
 
 class TestRenderFrame:
     def test_is_a_jpeg_of_the_frame_size(self):
-        img = Image.open(io.BytesIO(render_frame(1, "content", "ad")))
+        img = Image.open(io.BytesIO(render_frame(1, "content")))
         assert img.format == "JPEG"
         assert img.size == FRAME_SIZE
 
-    def test_labels_change_the_image(self):
-        assert render_frame(1, "content", "ad") != render_frame(1, "ad", "ad")
-        assert render_frame(1, "content", "ad") != render_frame(1, "content", "content")
+    def test_the_true_label_changes_the_image(self):
+        frames = {render_frame(1, label) for label in LABEL_NAMES}
+        assert len(frames) == len(LABEL_NAMES)
+
+    def test_the_number_changes_the_image(self):
+        assert render_frame(1, "content") != render_frame(2, "content")
+
+
+class TestTruthTile:
+    @pytest.mark.parametrize("label", LABEL_NAMES)
+    def test_is_a_square_picture_that_isnt_blank(self, label):
+        tile = truth_tile(label)
+        assert tile.mode == "RGBA"
+        assert tile.size == (TILE_SIZE, TILE_SIZE)
+        assert tile.getbbox() is not None  # something is drawn
+
+    def test_every_label_looks_different(self):
+        tiles = {truth_tile(label).tobytes() for label in LABEL_NAMES}
+        assert len(tiles) == len(LABEL_NAMES)
+
+    def test_without_an_emoji_font_the_label_is_written(self):
+        with patch("hush.sandbox._emoji_font", return_value=None):
+            truth_tile.cache_clear()
+            try:
+                assert truth_tile("ad").tobytes() == _text_tile("ad", TILE_SIZE).tobytes()
+            finally:
+                truth_tile.cache_clear()
 
 
 class TestSyntheticSource:
@@ -125,8 +151,8 @@ class TestSyntheticSource:
         source.tick()
         controls.truth, controls.predicted = "ad", "content"
         source.tick()
-        assert frames[0].image_bytes == render_frame(1, "content", "content")
-        assert frames[1].image_bytes == render_frame(2, "ad", "content")
+        assert frames[0].image_bytes == render_frame(1, "content")
+        assert frames[1].image_bytes == render_frame(2, "ad")
 
     def test_active_mode_runs_the_timer_and_idle_stops_it(self, qapp):
         source, _, _ = self._source()
@@ -144,9 +170,8 @@ class TestSyntheticSource:
         assert not source.extension.muted
 
 
-class TestFrameFont:
-    def test_widest_text_fits_inside_the_frame(self):
-        font = _frame_font()
-        width, height = FRAME_SIZE
-        assert font.getlength(WIDEST_LINE) <= width - 2 * MARGIN
-        assert 3 * font.size * LINE_SPACING <= height - 2 * MARGIN
+class TestNumberFont:
+    def test_widest_number_fits_the_left_half(self):
+        font = _number_font()
+        assert font.getlength(WIDEST_NUMBER) <= FRAME_SIZE[0] // 2 - 2 * MARGIN
+        assert font.size <= TILE_SIZE

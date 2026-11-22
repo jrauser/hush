@@ -68,6 +68,13 @@ class SelectionManager:
         self._selected.update(visible_keys)
         self._changed()
 
+    def replace(self, keys):
+        """Make `keys` the whole selection (e.g. to mirror a missed-ad range)."""
+        new = set(keys)
+        if new != self._selected:
+            self._selected = new
+            self._changed()
+
     def deselect(self, key: str):
         """Remove a single key from the selection (no-op if not selected)."""
         if key in self._selected:

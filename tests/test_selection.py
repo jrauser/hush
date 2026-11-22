@@ -153,3 +153,18 @@ class TestRetainAndChanges:
         sel.select_all(["a"])       # change
         sel.clear()                 # change
         assert len(calls) == 4
+
+
+class TestReplace:
+    def test_makes_keys_the_whole_selection(self):
+        sel = SelectionManager()
+        sel.select_all(["a", "b"])
+        sel.replace(["b", "c"])
+        assert sel.selected == {"b", "c"}
+
+    def test_reports_only_real_changes(self):
+        calls = []
+        sel = SelectionManager(on_change=lambda: calls.append(1))
+        sel.replace(["a"])
+        sel.replace(["a"])
+        assert len(calls) == 1
