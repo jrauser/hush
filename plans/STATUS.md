@@ -28,7 +28,7 @@ Next is feature 08: the same corrections in the desktop's Monitor mode, plus a l
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 
-Files numbered `99` are parked ideas (sketches only). One gets the next feature number if it's picked up. Current: `99starter_model_sketch.md`.
+Files numbered `99` are parked ideas (sketches only). One gets the next feature number if it's picked up. Current: `99starter_model_sketch.md`, `99upstream_clip_sketch.md`.
 
 ## Where things are
 

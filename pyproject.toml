@@ -14,6 +14,9 @@ dependencies = [
     "joblib>=1.3",
     "numpy>=2.0",
     "openai-clip>=1.0",
+    # openai-clip imports pkg_resources, which setuptools removed in 82.
+    # Stopgap; see plans/99upstream_clip_sketch.md for the real fix.
+    "setuptools<82",
     "tqdm>=4.0",
     "fastapi>=0.110",
     "python-multipart>=0.0.6",
