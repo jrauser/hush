@@ -39,6 +39,7 @@ class HoldStats:
 HOLD_ENDED_BY_CONTENT = "steady content"
 HOLD_ENDED_BY_MANUAL_MUTE = "a manual mute"
 HOLD_ENDED_BY_USER = "the user"
+HOLD_ENDED_BY_AUTO_MUTE_OFF = "turning Auto mute off"
 
 
 class MuteFSM:
@@ -148,6 +149,17 @@ class MuteFSM:
         self._end_hold(HOLD_ENDED_BY_USER)
 
     def pause(self):
+        self.paused = True
+
+    def release(self):
+        """Auto mute off: forget any mute or override and stop acting until resumed.
+
+        The caller unmutes the tab; this keeps the FSM from thinking it's
+        still muted when it's turned back on.
+        """
+        self._end_hold(HOLD_ENDED_BY_AUTO_MUTE_OFF)
+        self.mode = MuteMode.UNMUTED
+        self.ad_streak = self.ok_streak = 0
         self.paused = True
 
     def resume(self):

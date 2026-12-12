@@ -26,6 +26,9 @@ from hush.mute_fsm import MuteFSM
 
 logger = logging.getLogger(__name__)
 
+SOURCE_MONITOR = "monitor"  # stored because you labeled it while monitoring
+SOURCE_BULK = "bulk"        # stored by Bulk capture
+
 LABEL_NAMES = ["ad", "content", "neither"]
 UNCERTAIN_THRESH = 0.80
 # A forced prediction gets this probability; the rest is shared by the others.
@@ -45,8 +48,9 @@ class FrameResult:
     probs: list                   # [P(ad), P(content), P(neither)]
     uncertain: bool               # max(probs) < threshold
     fsm_action: Optional[str]     # 'mute', 'unmute', or None
-    relabeled: bool = False
+    relabeled: bool = False       # you labeled it (it's stored, with your label)
     user_label: Optional[str] = None
+    saved: bool = False           # Bulk capture stored it, label or not
     muted: bool = False           # FSM mute state after this frame
     features: Optional[np.ndarray] = None  # extractor output, shape [D]
 
@@ -54,6 +58,11 @@ class FrameResult:
     def frame_id(self) -> str:
         """Stable identifier: the file name, unchanged when relabel moves the file."""
         return os.path.basename(self.path)
+
+    @property
+    def stored(self) -> bool:
+        """In screenshots/ and the database, not just a temp file."""
+        return self.saved or self.relabeled
 
     @property
     def display_label(self) -> str:
@@ -302,29 +311,42 @@ class FramePipeline:
                 self.store.set_label(result.path, previous)
                 result.user_label = previous
 
+    def save_frame(self, result: FrameResult):
+        """Store a frame for labeling later (Bulk capture), without a label."""
+        if not result.stored:
+            self._store_frame(result, source=SOURCE_BULK)
+        result.saved = True
+
     def relabel_frame(self, result: FrameResult, label: str):
-        """Move a frame to permanent storage and record in DB."""
+        """Label a frame, storing it first if it's still a temp file."""
         if result.relabeled:
             return
-
-        fname = os.path.basename(result.path)
-        dest = os.path.join(self.screenshot_dir, fname)
-        shutil.move(result.path, dest)
-
-        result.path = dest
+        if not result.stored:
+            self._store_frame(result, source=SOURCE_MONITOR)
         result.relabeled = True
         result.user_label = label
+        self.store.set_label(result.path, label)
 
-        self.store.add_screenshot(dest, result.captured_at, source="monitor")
-        self.store.set_label(dest, label)
+    def _store_frame(self, result: FrameResult, source: str):
+        """Move a temp frame into screenshots/ and add its database row."""
+        dest = os.path.join(self.screenshot_dir, os.path.basename(result.path))
+        shutil.move(result.path, dest)
+        result.path = dest
+        self.store.add_screenshot(dest, result.captured_at, source=source)
 
     def unrelabel_frame(self, result: FrameResult):
-        """Reverse relabel_frame(): drop the DB row and return the file to temp.
+        """Reverse relabel_frame().
 
-        Back in the temp dir, the frame ages out of history and is deleted
-        like any other unlabeled frame.
+        A frame Bulk capture saved stays saved, just without a label. Any other
+        loses its DB row and goes back to temp, where it ages out of history
+        and is deleted like any other unlabeled frame.
         """
         if not result.relabeled:
+            return
+        result.relabeled = False
+        result.user_label = None
+        if result.saved:
+            self.store.clear_labels_bulk([result.path])
             return
 
         self.store.delete_screenshots([result.path])
@@ -332,12 +354,10 @@ class FramePipeline:
         shutil.move(result.path, dest)
 
         result.path = dest
-        result.relabeled = False
-        result.user_label = None
 
     def delete_temp_file(self, result: FrameResult):
         """Delete a temp frame file (called when it ages out of history)."""
-        if not result.relabeled:
+        if not result.stored:
             try:
                 os.remove(result.path)
             except OSError:

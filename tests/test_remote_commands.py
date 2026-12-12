@@ -21,7 +21,7 @@ from hush.remote_server import (  # noqa: E402
     CMD_MISSED_AD_START, CMD_RELABEL, CMD_RETRAIN, CMD_UNDO, CMD_WRONG_MUTE,
     TRAINING_DONE, TRAINING_FAILED, TRAINING_RUNNING,
 )
-from hush.v2app import MODE_BULK, MODE_LIVE, HushApp  # noqa: E402
+from hush.v2app import HushApp  # noqa: E402
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes  # noqa: E402
 
 AD = [0.95, 0.03, 0.02]
@@ -49,14 +49,14 @@ def app(qapp, tmp_path):
         model=str(tmp_path / "none.joblib"), db=":memory:", port=0, interval=2.0,
         bulk_interval=7, mute_delay=2, unmute_delay=3, history_size=150,
         screenshot_dir=str(tmp_path / "shots"), remote_port=0,
-        models_dir=str(tmp_path / "models"), sandbox_dir=None,
+        models_dir=str(tmp_path / "models"), sandbox_dir=None, no_model=False,
     )
     with patch("hush.v2app.HushServer"):
         app = HushApp(args)
     pipeline = make_fake_pipeline(mute_delay=2, unmute_delay=3)
     pipeline.store = app._store  # one database, as in the real app
     app._session.pipeline = pipeline
-    app._mode = MODE_LIVE
+    app._set_bulk_capture(False)  # as when Hush starts with a model
     app._model_path = OLD_MODEL
     _record_run(app._store, OLD_MODEL, 0.95)
     app._load_model = MagicMock()
@@ -96,9 +96,9 @@ class TestDispatch:
         assert app._sel.selected == {f.frame_id for f in app._session.missed_ad.frames(
             app._session.history)}
 
-    def test_ignored_outside_live_mode(self, app):
+    def test_ignored_without_a_model(self, app):
         _feed(app, AD, AD)
-        app._mode = MODE_BULK
+        app._session.pipeline = None
         app._on_remote_command(CMD_WRONG_MUTE, {})
         assert app._session.last_correction is None
 

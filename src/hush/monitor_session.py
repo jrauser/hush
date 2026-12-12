@@ -2,21 +2,27 @@
 
 A MonitorSession owns what monitoring a stream involves: the pipeline (model
 and mute state machine), the recent frames, the browser's manual mutes and
-unmutes waiting for the next frame, the last correction (for undo), and a
-missed ad being bracketed. The desktop and the phone drive the same session
-through the same actions; HushApp only adds the windows around it.
+unmutes waiting for the next frame, the last correction (for undo), a missed
+ad being bracketed, and the two switches: Auto mute (whether the FSM acts)
+and Bulk capture (whether frames are saved for labeling later). The desktop
+and the phone drive the same session through the same actions; HushApp only
+adds the windows around it.
 
 The session mutes and unmutes the tab through the `audio` it's given (the
 extension server, or the sandbox's synthetic source).
 """
 
 import logging
+import os
+import time
 from collections import deque
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Callable, Optional, Protocol, Sequence
 
 from hush.corrections import MissedAdRange, frames_for_seconds, last_mute_episode
-from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult
+from hush.frame_pipeline import SOURCE_BULK, CorrectionRecord, FramePipeline, FrameResult
+from hush.label_store import LabelStore
 from hush.monitor_bar import Flow, MonitorState, can_start_missed_ad
 from hush.mute_fsm import HoldStats
 
@@ -30,6 +36,21 @@ logger = logging.getLogger(__name__)
 WRONG_MUTE_HOLD_S = 30
 # Wrong mute stays available this long after Hush unmutes on its own.
 WRONG_MUTE_GRACE_S = 5
+# Bulk capture saves a frame once this fraction of a capture interval short of
+# its interval: frames arrive every 2 s, so "every 7 s" saves every 6-8 s
+# rather than drifting to every 8.
+BULK_TOLERANCE = 0.5
+
+
+def stream_interval(auto_mute: bool, bulk_capture: bool,
+                    monitor_s: float, bulk_s: float) -> Optional[float]:
+    """How often the extension should send frames; None to stop it.
+
+    Auto mute needs a frame every `monitor_s`, Bulk capture one every
+    `bulk_s`; with both on, the faster wins.
+    """
+    wanted = [s for on, s in ((auto_mute, monitor_s), (bulk_capture, bulk_s)) if on]
+    return min(wanted) if wanted else None
 
 
 class Audio(Protocol):
@@ -41,13 +62,22 @@ class Audio(Protocol):
 class ProcessedFrame:
     result: FrameResult
     evicted: Optional[FrameResult]  # the oldest frame, if it aged out of the history
+    saved: bool = False             # Bulk capture stored it
 
 
 class MonitorSession:
-    def __init__(self, audio: Audio, interval_s: Callable[[], float], history_size: int):
-        """`interval_s` gives the current capture interval (it can change in Settings)."""
+    def __init__(self, audio: Audio, store: LabelStore, interval_s: Callable[[], float],
+                 bulk_interval_s: Callable[[], float], screenshot_dir: Callable[[], str],
+                 history_size: int):
+        """The callables give settings that can change while running."""
         self._audio = audio
+        self._store = store
         self._interval_s = interval_s
+        self._bulk_interval_s = bulk_interval_s
+        self._screenshot_dir = screenshot_dir
+        self.bulk_capture = False
+        self.saved_count = 0  # frames Bulk capture saved since it was turned on
+        self._last_saved_at: Optional[float] = None
         self.pipeline: Optional[FramePipeline] = None
         self.history: deque[FrameResult] = deque(maxlen=history_size)
         self.frame_count = 0  # frames processed; never capped, unlike the history
@@ -61,16 +91,59 @@ class MonitorSession:
 
     # ── Frames ────────────────────────────────────────────────────────────────
 
-    def process_frame(self, image_bytes: bytes, timestamp: str) -> Optional[ProcessedFrame]:
-        """Classify a frame, let the FSM act, and keep it in the history.
+    # ── Switches ──────────────────────────────────────────────────────────────
 
-        None when there's no model or monitoring is paused.
-        """
+    @property
+    def auto_mute(self) -> bool:
+        """Whether the FSM mutes and unmutes; it needs a model."""
+        return self.pipeline is not None and not self.pipeline.fsm.paused
+
+    def set_auto_mute(self, on: bool):
         if self.pipeline is None:
-            logger.warning("Frame received but no model loaded; dropping it")
-            return None
-        if self.pipeline.fsm.paused:
-            return None
+            return
+        if on:
+            self.pipeline.fsm.resume()
+            logger.info("Auto mute on")
+            return
+        # Never leave the sound off with nothing in charge of it.
+        self.cancel_missed_ad()
+        if self.pipeline.fsm.muted:
+            self._audio.unmute()
+        self.pipeline.fsm.release()
+        self._pending_user_muted = self._pending_user_unmuted = False
+        logger.info("Auto mute off")
+
+    def set_bulk_capture(self, on: bool):
+        if on and not self.bulk_capture:
+            self.saved_count = 0
+            self._last_saved_at = None
+        self.bulk_capture = on
+        logger.info("Bulk capture %s", "on" if on else "off")
+
+    def wanted_interval(self) -> Optional[float]:
+        """How often the extension should send frames now (None: stop)."""
+        return stream_interval(self.auto_mute, self.bulk_capture,
+                               self._interval_s(), self._bulk_interval_s())
+
+    # ── Frames ────────────────────────────────────────────────────────────────
+
+    def process_frame(self, image_bytes: bytes, timestamp: str,
+                      now: Optional[float] = None) -> Optional[ProcessedFrame]:
+        """Take a frame: classify it if there's a model (the FSM acts if Auto
+        mute is on), save it if Bulk capture is due, and keep it in the history.
+
+        None if the frame isn't wanted: no model and Bulk capture off.
+        """
+        now = time.monotonic() if now is None else now
+        if self.pipeline is None:
+            if not self.bulk_capture:
+                logger.warning("Frame received with no model and Bulk capture off; dropping it")
+                return None
+            result = self._save_unclassified(image_bytes, timestamp)
+            self._count_save(now)
+            evicted = self._keep(result)
+            logger.info("Frame #%d: saved (no model yet)", self.frame_count)
+            return ProcessedFrame(result, evicted, saved=True)
 
         hold = self.pipeline.fsm.hold
         result = self.pipeline.process_frame(
@@ -81,22 +154,57 @@ class MonitorSession:
         if hold is not None and self.pipeline.fsm.hold is not hold:
             self._log_hold_end(hold)
 
-        evicted = None
-        if len(self.history) == self.history.maxlen:
-            evicted = self.history[0]
-            self.pipeline.delete_temp_file(evicted)
-        self.history.append(result)
-        self.frame_count += 1
+        saved = self._bulk_save_due(now)
+        if saved:
+            self.pipeline.save_frame(result)
+            self._count_save(now)
+        evicted = self._keep(result)
         logger.info(
-            "Frame #%d: pred=%s  P(ad)=%.1f%%  uncertain=%s  fsm_action=%s",
+            "Frame #%d: pred=%s  P(ad)=%.1f%%  uncertain=%s  fsm_action=%s%s",
             self.frame_count, result.pred_label, result.prob_ad * 100,
-            result.uncertain, result.fsm_action,
+            result.uncertain, result.fsm_action, "  saved" if saved else "",
         )
         if result.fsm_action == "mute":
             self._audio.mute()
         elif result.fsm_action == "unmute":
             self._audio.unmute()
-        return ProcessedFrame(result, evicted)
+        return ProcessedFrame(result, evicted, saved=saved)
+
+    def _keep(self, result: FrameResult) -> Optional[FrameResult]:
+        """Add a frame to the history; return the one that aged out, if any."""
+        evicted = None
+        if len(self.history) == self.history.maxlen:
+            evicted = self.history[0]
+            if self.pipeline is not None:
+                self.pipeline.delete_temp_file(evicted)
+        self.history.append(result)
+        self.frame_count += 1
+        return evicted
+
+    def _bulk_save_due(self, now: float) -> bool:
+        if not self.bulk_capture:
+            return False
+        if self._last_saved_at is None:
+            return True
+        slack = BULK_TOLERANCE * (self.wanted_interval() or 0)
+        return now - self._last_saved_at >= self._bulk_interval_s() - slack
+
+    def _count_save(self, now: float):
+        self._last_saved_at = now
+        self.saved_count += 1
+
+    def _save_unclassified(self, image_bytes: bytes, timestamp: str) -> FrameResult:
+        """With no model yet: store the frame for labeling, with no prediction."""
+        now = datetime.now()
+        directory = self._screenshot_dir()
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, now.strftime("%Y%m%d_%H%M%S") + f"_{now.microsecond:06d}.jpg")
+        with open(path, "wb") as f:
+            f.write(image_bytes)
+        captured_at = timestamp or now.isoformat()
+        self._store.add_screenshot(path, captured_at, source=SOURCE_BULK)
+        return FrameResult(path=path, captured_at=captured_at, pred_label=None, prob_ad=None,
+                           probs=None, uncertain=False, fsm_action=None, saved=True)
 
     def manual_mute_changed(self, muted: bool):
         """The tab was muted or unmuted by hand in the browser."""
@@ -223,7 +331,8 @@ class MonitorSession:
         fsm = self.pipeline.fsm if self.pipeline else None
         return can_start_missed_ad(MonitorState(
             mute_mode=fsm.mode if fsm else MonitorState().mute_mode,
-            flow=self.flow, monitoring=fsm is not None, has_frames=bool(self.history),
+            flow=self.flow, monitoring=fsm is not None, auto_mute=self.auto_mute,
+            has_frames=bool(self.history),
         ))
 
     def start_missed_ad(self):

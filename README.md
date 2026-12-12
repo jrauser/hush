@@ -11,10 +11,11 @@ You train it on your own content by labeling a few hundred frames. It learns wha
 Hush has two components that talk to each other over a local WebSocket:
 
 - **Chrome extension** — Captures periodic still frames from a browser tab and sends them to the desktop app. Also receives mute/unmute commands and applies them to the tab's audio.
-- **Desktop app** — Receives frames, stores them, and runs the classifier. Has three modes:
-  - **Training Data** — Captures a large number of training examples. Watch a stream for an hour or two, then label the captured frames by hand in the **Review** window.
-  - **Train** — Extracts CLIP features from labeled frames and trains a Gradient Boosting classifier with cross-validation.
-  - **Monitor** — Runs the trained classifier on incoming frames in real time and sends mute/unmute commands back to the extension. Frames are not stored unless you correct the classifier. After making corrections, retrain to improve accuracy.
+- **Desktop app** — Receives frames, runs the classifier, and stores what you need for training. Its main window shows frames as they arrive and has two switches:
+  - **Auto mute** — Runs the trained classifier on incoming frames in real time and sends mute/unmute commands back to the extension. Frames aren't stored unless you correct the classifier. After making corrections, retrain to improve accuracy.
+  - **Bulk capture** — Saves a frame every few seconds to label later. Watch a stream for an hour or two, then label the saved frames in the **Review** window. It's on from the start when there's no model yet.
+
+  **Review** (Window → Review) is where you browse and label saved frames, and **Models** (Window → Models) is where you train classifiers (Gradient Boosting on CLIP features, with cross-validation) and choose the active one.
 
 ---
 
@@ -49,14 +50,15 @@ cached after the first install. On macOS it also builds `Hush.app` (see
 
 ### 3. Collect training data
 
-Launch the app and navigate to the **Training Data** tab:
+Launch the app:
 
 ```bash
 .venv/bin/python -m hush.v2app
 ```
 
 - Click **Enable on this tab** in the Hush extension popup to connect the
-  extension, then click **Bulk Capture** in the app to start capturing frames.
+  extension. With no model yet, **Bulk capture** is already on (top right): the
+  app saves a frame every 7 seconds and shows it in the window, tagged *saved*.
 - Let it run through a representative stretch of content — including both the
   material you want muted and the material you want unmuted. A few hundred
   frames of each is enough to start.
@@ -91,9 +93,12 @@ because features are cached.
 
 ### 6. Monitor a live stream
 
-Switch to the **Monitor** tab. Click **Enable on this tab** in the extension
-popup on your stream tab. The app will start classifying frames and muting/
-unmuting automatically.
+Once a model is active, **Auto mute** comes on. Click **Enable on this tab** in
+the extension popup on your stream tab. The app will start classifying frames
+and muting/unmuting automatically. Turn **Bulk capture** off unless you want to
+keep collecting frames (with both on, Hush monitors and saves a frame every
+few seconds, tagged *saved* in the grid). Both switches are also in the
+**Monitor** menu (⌘⇧M, ⌘⇧B).
 
 - Green border = content (unmuted)
 - Red border = ad (muted)
@@ -137,6 +142,10 @@ unmuting automatically.
   (`A`). `C`/`N`/`X` label the highlighted frames that way instead, and
   **Cancel** (`Esc`) drops the missed ad and unmutes. The range is shared with
   the phone, so you can start it on one and finish on the other.
+- With **Auto mute** off (header: AUTO MUTE OFF), Hush still shows and
+  classifies frames that arrive (for example while Bulk capture runs) but never
+  mutes or unmutes, and Missed ad and Wrong mute are off. Turning it off unmutes
+  the tab if Hush had muted it.
 
 ### Phone remote
 
@@ -160,6 +169,7 @@ must be on the same Wi-Fi network.
   model's AUC next to the old one. If it's worse, go back to the old model
   with **Window → Models** on the laptop.
 - **Undo** reverses the last thing you did from the phone.
+- **Auto mute off / on** (top right) works like the switch on the laptop.
 - Tap any recent frame to see it full screen and relabel it. It stays put while
   new frames keep arriving behind it.
 
@@ -185,8 +195,11 @@ correction usually gets the model to the point where it rarely makes mistakes.
   --interval SECONDS   Capture interval in seconds (default: 2)
   --mute-delay N       Ad frames before muting (default: 2)
   --unmute-delay N     Content frames before unmuting (default: 3)
+  --bulk-interval N    Seconds between frames Bulk capture saves (default: 7)
   --history-size N     Frames kept in the live monitor history (default: 150)
   --remote-port PORT   Run the phone remote on PORT, overriding Settings; 0 = off
+  --no-model           Start without a model, as on a first run (Bulk capture on,
+                       Auto mute unavailable); handy with --sandbox
   --sandbox            Try the app with synthetic frames; everything it writes goes
                        to a new /tmp/hush_sandbox_* directory (see below)
 ```
@@ -269,6 +282,7 @@ hush/
 │   ├── model_browser.py      Model browser UI
 │   ├── mute_fsm.py           Mute state machine
 │   ├── monitor_session.py    Monitoring and corrections, shared by the desktop and the phone
+│   ├── toggle_switch.py      The on/off switches in the header
 │   ├── grid_widgets.py       Frame tiles, the zoom view, click and drag handling
 │   ├── review_window.py      The Review window: browse and label saved frames
 │   ├── monitor_bar.py        What the Monitor bar and header show, from named states
@@ -289,6 +303,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-545 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+579 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

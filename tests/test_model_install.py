@@ -26,7 +26,9 @@ def _fake_pipeline(extractor="clip", muted=False):
 
 def _fake_app(pipeline=None, history=()):
     server = MagicMock()
-    session = MonitorSession(server, interval_s=lambda: 2.0, history_size=150)
+    session = MonitorSession(server, MagicMock(), interval_s=lambda: 2.0,
+                             bulk_interval_s=lambda: 7.0, screenshot_dir=lambda: "shots",
+                             history_size=150)
     session.pipeline = pipeline
     session.history.extend(history)
     app = SimpleNamespace(

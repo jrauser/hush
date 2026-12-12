@@ -378,3 +378,20 @@ class TestModes:
             fsm.update(label)
         assert fsm.mode == MuteMode.UNMUTED and fsm.hold is None
 
+
+class TestRelease:
+    def test_forgets_the_mute_and_waits(self):
+        fsm = MuteFSM(mute_delay=2, unmute_delay=3)
+        fsm.update('ad')
+        fsm.update('ad')
+        fsm.release()
+        assert fsm.paused and not fsm.muted and fsm.mode == MuteMode.UNMUTED
+        assert fsm.update('ad') is None
+
+    def test_ends_a_wrong_mute_hold(self):
+        fsm = MuteFSM()
+        fsm.hold_unmuted(5)
+        hold = fsm.hold
+        fsm.release()
+        assert fsm.hold is None and hold.ended_by == "turning Auto mute off"
+

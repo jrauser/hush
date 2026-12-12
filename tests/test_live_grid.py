@@ -17,8 +17,9 @@ from PyQt6.QtGui import QKeyEvent  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QMenu  # noqa: E402
 
 from hush.server import FrameData  # noqa: E402
-from hush.grid_widgets import FADE_S, SELECTION_COLOR, TAG_LABELED, FrameThumb  # noqa: E402
-from hush.v2app import MODE_BULK, MODE_LIVE, HushApp  # noqa: E402
+from hush.grid_widgets import FADE_S, SELECTION_COLOR, TAG_LABELED, TAG_SAVED, FrameThumb  # noqa: E402
+from hush.toggle_switch import ToggleSwitch  # noqa: E402
+from hush.v2app import HushApp  # noqa: E402
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes  # noqa: E402
 
 
@@ -32,7 +33,7 @@ def _args(tmp_path, history_size=150):
         model=str(tmp_path / "no_model.joblib"), db=":memory:", port=0,
         interval=2.0, bulk_interval=7, mute_delay=2, unmute_delay=3,
         history_size=history_size, screenshot_dir=str(tmp_path / "shots"),
-        remote_port=0, models_dir=str(tmp_path / "models"), sandbox_dir=None,
+        remote_port=0, models_dir=str(tmp_path / "models"), sandbox_dir=None, no_model=False,
     )
 
 
@@ -47,7 +48,7 @@ def make_app(qapp, tmp_path):
         pipeline.screenshot_dir = str(tmp_path / "shots")
         os.makedirs(pipeline.screenshot_dir, exist_ok=True)
         app._session.pipeline = pipeline
-        app._mode = MODE_LIVE
+        app._set_bulk_capture(False)  # as when Hush starts with a model
         apps.append(app)
         return app
 
@@ -157,14 +158,6 @@ def _feed_probs(app, probs, n):
 
 
 class TestControlsBar:
-    def test_visible_only_in_monitor_mode(self, make_app):
-        app = make_app()
-        app._update_status()
-        assert app._live_controls.isVisibleTo(app)
-        app._mode = MODE_BULK
-        app._update_status()
-        assert not app._live_controls.isVisibleTo(app)
-
     def test_wrong_mute_enabled_only_with_an_uncorrected_mute(self, make_app):
         app = make_app()
         _feed_probs(app, CONTENT_PROBS, 3)
@@ -203,10 +196,10 @@ class TestControlsBar:
         app._on_retrain_failed("boom")
         assert app._retrain_btn.isEnabled()
 
-    def test_corrections_ignored_outside_monitor_mode(self, make_app):
+    def test_corrections_ignored_without_a_model(self, make_app):
         app = make_app()
         _feed_probs(app, AD_PROBS, 2)
-        app._mode = MODE_BULK
+        app._session.pipeline = None
         assert app._run_correction(app._session.fix_wrong_mute) is False
         assert app._session.last_correction is None
 
@@ -235,7 +228,7 @@ class TestStatusBarFeedback:
 from hush.corrections import EDGE_START  # noqa: E402
 from hush.remote_server import CMD_MISSED_AD_NUDGE  # noqa: E402
 from hush.monitor_bar import (  # noqa: E402
-    ALREADY_MUTED_TOOLTIP, HELD_GRID_TEXT, MISSED_AD_OVER_TEXT, MISSED_AD_PLAYING_TEXT,
+    ALREADY_MUTED_TOOLTIP, HELD_GRID_TEXT, NO_MODEL_CAPTURING_TEXT, MISSED_AD_OVER_TEXT, MISSED_AD_PLAYING_TEXT,
     MUTE_OVERRIDE_TEXT, UNMUTE_OVERRIDE_TEXT, WRONG_MUTE_OVERRIDE_TEXT,
 )
 from hush.v2app import (  # noqa: E402
@@ -485,11 +478,6 @@ class TestLiveStrip:
         assert app.width() == 1200
         assert 0 < len(app._live_strip.thumbs) == app._live_strip.capacity() < 30
 
-    def test_hidden_outside_monitor_mode(self, make_app):
-        app = make_app()
-        app._mode = MODE_BULK
-        app._update_live_controls()
-        assert not app._live_strip.isVisibleTo(app)
 
 
 # ── A bar that changes with each step (08 Phase 4) ────────────────────────────
@@ -945,6 +933,13 @@ class TestFooter:
         assert thumb.findChild(QLabel, "status_tag").text() == TAG_LABELED
         assert thumb.findChild(QLabel, "caption_text").text().startswith("content")
 
+    def test_a_bulk_captured_frame_says_saved(self, make_app):
+        app = make_app()
+        app._set_bulk_capture(True)
+        _feed(app, 1)
+        thumb = FrameThumb(_newest(app), idx=0)
+        assert thumb.findChild(QLabel, "status_tag").text() == TAG_SAVED
+
     def test_an_unstored_frame_has_no_tag(self, make_app):
         thumb = self._thumb(make_app)
         assert thumb.findChild(QLabel, "status_tag") is None
@@ -1000,4 +995,109 @@ class TestReviewHookup:
         assert app._models is first
         assert first.isVisible() and not first.isModal()
         assert app.isEnabled()
+
+
+# ── Auto mute and Bulk capture (10 Phase 4) ───────────────────────────────────
+
+def _header_switches(app):
+    return app.findChildren(ToggleSwitch)
+
+
+class TestSwitches:
+    def test_header_and_menu_share_the_switches(self, make_app):
+        app = make_app()
+        app._update_status()
+        monitor = next(m for m in app.menuBar().findChildren(QMenu) if m.title() == "Monitor")
+        assert [a.text() for a in monitor.actions()] == ["Auto mute", "Bulk capture"]
+        auto_mute, bulk = _header_switches(app)
+        assert auto_mute.isChecked() and not bulk.isChecked()
+
+    def test_clicking_a_switch_flips_the_setting_and_the_menu(self, make_app):
+        app = make_app()
+        _, bulk = _header_switches(app)
+        bulk.click()
+        assert app._session.bulk_capture and app._bulk_capture_action.isChecked()
+        assert bulk.isChecked()
+
+    def test_a_switch_follows_the_menu(self, make_app):
+        app = make_app()
+        auto_mute, _ = _header_switches(app)
+        app._auto_mute_action.trigger()
+        assert not auto_mute.isChecked()
+
+    def test_auto_mute_switch_is_disabled_without_a_model(self, qapp, tmp_path):
+        with patch("hush.v2app.HushServer"):
+            app = HushApp(_args(tmp_path))
+        auto_mute, bulk = _header_switches(app)
+        assert not auto_mute.isEnabled() and bulk.isChecked()
+        app.close()
+
+    def test_auto_mute_off_from_the_menu(self, make_app):
+        app = make_app()
+        app._auto_mute_action.trigger()
+        assert not app._session.auto_mute
+        assert app._live_status_key() == "AUTO_MUTE_OFF"
+        assert not app._missed_ad_btn.isEnabled() and not app._wrong_mute_btn.isEnabled()
+
+    def test_the_stream_follows_the_switches(self, make_app):
+        app = make_app()
+        server = app._server
+        server.extension.connected = True
+        server.set_mode.reset_mock()
+        app._bulk_capture_action.trigger()       # both on: the faster interval
+        server.set_mode.assert_called_with("active", interval_sec=2.0)
+        app._auto_mute_action.trigger()          # bulk alone
+        server.set_mode.assert_called_with("active", interval_sec=7.0)
+        app._bulk_capture_action.trigger()       # neither
+        server.set_mode.assert_called_with("idle")
+
+    def test_nothing_is_sent_while_disconnected(self, make_app):
+        app = make_app()
+        app._server.extension.connected = False
+        app._server.set_mode.reset_mock()
+        app._bulk_capture_action.trigger()
+        app._server.set_mode.assert_not_called()
+
+    def test_bulk_capture_shows_its_count(self, make_app):
+        app = make_app()
+        app._bulk_capture_action.trigger()
+        _feed(app, 1)
+        assert app._bulk_label.text() == "Bulk capturing \u00b7 1 frame"
+
+    def test_a_saved_frame_reloads_an_open_review(self, make_app):
+        app = make_app()
+        app._session.pipeline.store = app._store
+        app._open_review()
+        app._bulk_capture_action.trigger()
+        _feed(app, 1)
+        assert len(app._review._visible_keys()) == 1
+
+    def test_the_phone_toggles_auto_mute(self, make_app):
+        from hush.remote_server import CMD_PAUSE
+        app = make_app()
+        app._on_remote_command(CMD_PAUSE, {})
+        assert not app._session.auto_mute and not app._auto_mute_action.isChecked()
+        app._on_remote_command(CMD_PAUSE, {})
+        assert app._session.auto_mute
+
+
+class TestStartingWithoutAModel:
+    def _app(self, qapp, tmp_path):
+        with patch("hush.v2app.HushServer"):
+            return HushApp(_args(tmp_path))
+
+    def test_bulk_capture_is_on_and_auto_mute_unavailable(self, qapp, tmp_path):
+        app = self._app(qapp, tmp_path)
+        assert app._session.bulk_capture and app._bulk_capture_action.isChecked()
+        assert not app._auto_mute_action.isEnabled()
+        app.close()
+
+    def test_frames_are_saved_and_shown(self, qapp, tmp_path):
+        app = self._app(qapp, tmp_path)
+        app._server.extension.connected = True
+        _feed(app, 2)
+        assert len(app._visible_items()) == 2 and all(f.saved for f in app._visible_items())
+        assert app._live_status_key() == "CAPTURING"
+        assert app._paused_label.text() == NO_MODEL_CAPTURING_TEXT
+        app.close()
 

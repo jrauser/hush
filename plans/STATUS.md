@@ -28,7 +28,7 @@ Feature 08 was merged into `main` on 2026-12-12 after sandbox testing and some l
 | 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | `07phone_remote_notes.md` |
 | 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` | `08desktop_corrections_plan.md` | `08desktop_corrections_notes.md` |
 | 09 | Sandbox: synthetic frames and throwaway storage for testing the UI | `09sandbox_sketch.md` | `09sandbox_plan.md` | `09sandbox_notes.md` |
-| 10 | Windows: Auto mute and Bulk capture switches in the main window, a separate Review window, menus (in progress, Phases 1–3 of 5 built; branch `windows`) | `10windows_sketch.md` | `10windows_plan.md` | `10windows_notes.md` |
+| 10 | Windows: Auto mute and Bulk capture switches in the main window, a separate Review window, menus (in progress, Phases 1–4 of 5 built; branch `windows`) | `10windows_sketch.md` | `10windows_plan.md` | `10windows_notes.md` |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 

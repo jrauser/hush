@@ -23,7 +23,7 @@ from PyQt6.QtCore import Qt  # noqa: E402
 from hush.sandbox import MUTED_TEXT, SOUND_ON_TEXT, SandboxPathError, SyntheticSource  # noqa: E402
 from hush.remote_server import CMD_WRONG_MUTE  # noqa: E402
 from hush.settings_dialog import KEY_ACTIVE_MODEL, KEY_SCREENSHOT_DIR  # noqa: E402
-from hush.v2app import MODE_LIVE, HushApp, enter_sandbox  # noqa: E402
+from hush.v2app import HushApp, enter_sandbox  # noqa: E402
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes  # noqa: E402
 
 
@@ -76,7 +76,7 @@ def _args(production):
         db=str(production / "hush.db"), port=0, interval=2.0, bulk_interval=7,
         mute_delay=2, unmute_delay=3, history_size=150,
         screenshot_dir=str(production / "screenshots"), remote_port=None,
-        models_dir=str(production / "models"), sandbox_dir=None,
+        models_dir=str(production / "models"), sandbox_dir=None, no_model=False,
     )
 
 
@@ -101,7 +101,6 @@ def make_sandbox_app(qapp, production, sandbox_parent, monkeypatch):
         pipeline.screenshot_dir = args.screenshot_dir
         pipeline.prediction_override = app._sandbox_prediction
         app._session.pipeline = pipeline
-        app._mode = MODE_LIVE
         apps.append(app)
         return app
 
@@ -265,3 +264,15 @@ def test_a_sandbox_session_leaves_the_real_data_untouched(make_sandbox_app, prod
     app.close()
 
     assert _snapshot(production) == before
+
+
+def test_no_model_ignores_the_real_active_model(production, sandbox_parent):
+    args = _args(production)
+    args.no_model = True
+    model = production / "models" / "real.joblib"
+    model.parent.mkdir(exist_ok=True)
+    model.write_bytes(b"model")
+    LabelStore(args.db).set_setting(KEY_ACTIVE_MODEL, str(model))
+    enter_sandbox(args)
+    assert args.model != str(model)
+

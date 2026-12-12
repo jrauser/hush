@@ -55,6 +55,7 @@ AUTOSCROLL_STEP = 20    # px per pointer move
 
 # The footer's status tag says what Hush has stored for a frame.
 TAG_LABELED = "labeled"   # you labeled it
+TAG_SAVED = "saved"       # Bulk capture stored it for labeling later
 
 
 def thumbnail(path: str, width: int, height: int) -> QPixmap:
@@ -105,8 +106,10 @@ def _drop_effect(widget: QWidget):
 
 
 def status_tag(result: FrameResult) -> Optional[str]:
-    """What Hush has stored for the frame, for the footer; None if nothing yet."""
-    return TAG_LABELED if result.relabeled else None
+    """What Hush has stored for the frame; None if nothing yet."""
+    if result.relabeled:
+        return TAG_LABELED
+    return TAG_SAVED if result.saved else None
 
 
 def prediction_color(result: FrameResult) -> str:

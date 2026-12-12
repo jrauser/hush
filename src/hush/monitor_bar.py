@@ -27,7 +27,8 @@ class MonitorState:
     mute_mode: MuteMode = MuteMode.UNMUTED
     flow: Flow = Flow.NONE
     grid_held: bool = False
-    paused: bool = False
+    auto_mute: bool = True           # the FSM mutes and unmutes (needs a model)
+    bulk_capture: bool = False       # frames are being saved for labeling later
     connected: bool = True
     monitoring: bool = True          # a model is loaded
     has_frames: bool = True
@@ -86,10 +87,14 @@ WRONG_MUTE_OVERRIDE_TEXT = ("In OVERRIDE after Wrong mute, normal operation resu
 UNMUTE_OVERRIDE_TEXT = ("In OVERRIDE after an unmute, normal operation resumes after"
                         " {seconds}s more of steady content")
 MUTE_OVERRIDE_TEXT = "In OVERRIDE after a manual mute, normal operation resumes when you unmute"
+AUTO_MUTE_OFF_TEXT = "Auto mute is off \u00b7 Hush won't mute or unmute"
+NO_MODEL_CAPTURING_TEXT = "No model yet \u00b7 Bulk capture is saving frames to label in Review"
+NO_MODEL_TEXT = "No model yet \u00b7 turn on Bulk capture to collect frames to label"
 
 STATUS_NO_MODEL = "NO MODEL"
+STATUS_CAPTURING = "CAPTURING"          # no model yet, Bulk capture saving frames
 STATUS_DISCONNECTED = "DISCONNECTED"
-STATUS_PAUSED = "PAUSED"
+STATUS_AUTO_MUTE_OFF = "AUTO_MUTE_OFF"
 STATUS_OVERRIDE = "OVERRIDE"
 STATUS_MUTED = "MUTED"
 STATUS_LIVE = "LIVE"
@@ -103,12 +108,12 @@ def plural(n: int, noun: str) -> str:
 
 def header_status(state: MonitorState) -> str:
     """The header's status key, shared with the phone."""
-    if not state.monitoring:
-        return STATUS_NO_MODEL
     if not state.connected:
         return STATUS_DISCONNECTED
-    if state.paused:
-        return STATUS_PAUSED
+    if not state.monitoring:
+        return STATUS_CAPTURING if state.bulk_capture else STATUS_NO_MODEL
+    if not state.auto_mute:
+        return STATUS_AUTO_MUTE_OFF
     if state.mute_mode in OVERRIDE_MODES:
         return STATUS_OVERRIDE
     if state.mute_mode == MuteMode.MUTED:
@@ -117,13 +122,13 @@ def header_status(state: MonitorState) -> str:
 
 
 def can_start_missed_ad(state: MonitorState) -> bool:
-    """A missed ad needs frames to bracket, and an ad Hush hasn't already muted.
+    """A missed ad needs Auto mute, frames to bracket, and an ad Hush hasn't already muted.
 
     While Hush has muted, the ad wasn't missed; an ad it caught late is fixed
     by selecting the early frames and pressing A instead.
     """
-    return (state.monitoring and state.flow == Flow.NONE and state.has_frames
-            and state.mute_mode not in MUTED_MODES)
+    return (state.monitoring and state.auto_mute and state.flow == Flow.NONE
+            and state.has_frames and state.mute_mode not in MUTED_MODES)
 
 
 def bar_spec(state: MonitorState) -> BarSpec:
@@ -132,7 +137,7 @@ def bar_spec(state: MonitorState) -> BarSpec:
         flow=_flow_button(state),
         wrong_mute=ButtonSpec(
             WRONG_MUTE_BUTTON_TEXT, WRONG_MUTE_TOOLTIP, visible=not in_flow,
-            enabled=state.monitoring and state.wrong_mute_available),
+            enabled=state.monitoring and state.auto_mute and state.wrong_mute_available),
         cancel_override=ButtonSpec(
             CANCEL_OVERRIDE_BUTTON_TEXT, CANCEL_OVERRIDE_TOOLTIP,
             # During a missed ad, its own notice and Cancel cover the override.
@@ -162,7 +167,8 @@ def _flow_button(state: MonitorState) -> ButtonSpec:
 
 
 def _notice(state: MonitorState) -> Optional[str]:
-    """Where you are, most specific first: a missed ad, then an override, then a held grid."""
+    """Where you are, most specific first: a missed ad, an override, a held grid,
+    then no model or Auto mute off."""
     if state.flow == Flow.AD_PLAYING:
         return MISSED_AD_PLAYING_TEXT
     if state.flow == Flow.AD_OVER:
@@ -175,4 +181,8 @@ def _notice(state: MonitorState) -> Optional[str]:
         return UNMUTE_OVERRIDE_TEXT.format(seconds=state.override_seconds_left)
     if state.grid_held:
         return HELD_GRID_TEXT
+    if not state.monitoring:
+        return NO_MODEL_CAPTURING_TEXT if state.bulk_capture else NO_MODEL_TEXT
+    if not state.auto_mute:
+        return AUTO_MUTE_OFF_TEXT
     return None

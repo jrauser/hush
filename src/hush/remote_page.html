@@ -33,8 +33,9 @@
   #status[data-status="LIVE"]     { color: #2ecc71; }
   #status[data-status="MUTED"]    { color: #e74c3c; }
   #status[data-status="OVERRIDE"],
-  #status[data-status="PAUSED"],
+  #status[data-status="AUTO_MUTE_OFF"],
   #status[data-status="NO MODEL"] { color: var(--orange); }
+  #status[data-status="CAPTURING"] { color: #5dade2; }
   #status[data-status="OFFLINE"]  { color: var(--yellow); }
   #pause-btn { background: var(--panel); padding: 10px 14px; font-size: 0.95rem; }
 
@@ -139,7 +140,7 @@
 <body>
 <div id="topbar">
   <div id="status" data-status="STARTING">Connecting…</div>
-  <button id="pause-btn" type="button">Pause</button>
+  <button id="pause-btn" type="button">Auto mute off</button>
 </div>
 
 <div id="actions">
@@ -288,7 +289,9 @@ function render(state) {
   const status = el("status");
   status.dataset.status = state.status;
   status.textContent = state.status_text;
-  el("pause-btn").textContent = state.status === "PAUSED" ? "Resume" : "Pause";
+  // The Auto mute switch: says what pressing it will do.
+  el("pause-btn").textContent =
+    state.status === "AUTO_MUTE_OFF" ? "Auto mute on" : "Auto mute off";
   el("fix-mute").disabled = !state.can_fix_mute;
   el("missed-btn").disabled = !state.can_start_missed_ad;
   renderBracket(state.missed_ad);

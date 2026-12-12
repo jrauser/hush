@@ -11,13 +11,15 @@ import itertools
 import pytest
 
 from hush.monitor_bar import (
+    AUTO_MUTE_OFF_TEXT, NO_MODEL_CAPTURING_TEXT, NO_MODEL_TEXT, STATUS_AUTO_MUTE_OFF,
+    STATUS_CAPTURING, STATUS_DISCONNECTED, STATUS_NO_MODEL,
     AD_OVER_BUTTON_TEXT, CANCEL_BUTTON_TEXT, MARK_AS_AD_BUTTON_TEXT, MISSED_AD_BUTTON_TEXT,
     MUTE_OVERRIDE_TEXT, RESUME_BUTTON_TEXT, STATUS_LIVE, STATUS_MUTED, STATUS_OVERRIDE, Flow,
     MonitorState, bar_spec, can_start_missed_ad, header_status, plural,
 )
 from hush.mute_fsm import MUTED_MODES, OVERRIDE_MODES, UNMUTED_OVERRIDES, MuteMode
 
-BOOLEAN_FIELDS = ("grid_held", "paused", "connected", "monitoring", "has_frames",
+BOOLEAN_FIELDS = ("grid_held", "auto_mute", "bulk_capture", "connected", "monitoring", "has_frames",
                   "wrong_mute_available", "training")
 
 
@@ -52,7 +54,8 @@ class TestRulesForEveryState:
     def test_anything_unusual_is_explained(self, each):
         def rule(state):
             spec = bar_spec(state)
-            unusual = (state.flow != Flow.NONE or state.grid_held
+            unusual = (state.flow != Flow.NONE or state.grid_held or not state.monitoring
+                       or not state.auto_mute
                        or (state.monitoring and state.mute_mode in OVERRIDE_MODES))
             assert (spec.notice is not None) == unusual
         each(rule)
@@ -79,7 +82,7 @@ class TestRulesForEveryState:
 
     def test_header_says_override_exactly_in_an_override(self, each):
         def rule(state):
-            if state.monitoring and state.connected and not state.paused:
+            if state.monitoring and state.connected and state.auto_mute:
                 assert (header_status(state) == STATUS_OVERRIDE) == (state.mute_mode in OVERRIDE_MODES)
         each(rule)
 
@@ -103,7 +106,8 @@ class TestRulesForEveryState:
         def rule(state):
             wrong_mute = bar_spec(state).wrong_mute
             assert wrong_mute.visible == (state.flow == Flow.NONE)
-            assert wrong_mute.enabled == (state.monitoring and state.wrong_mute_available)
+            assert wrong_mute.enabled == (
+                state.monitoring and state.auto_mute and state.wrong_mute_available)
         each(rule)
 
     def test_retrain_waits_for_a_missed_ad_or_training_to_finish(self, each):
@@ -122,9 +126,9 @@ class TestRulesForEveryState:
             assert not spec.cancel_override.visible
         each(rule)
 
-    def test_a_missed_ad_never_starts_while_muted(self, each):
+    def test_a_missed_ad_never_starts_while_muted_or_with_auto_mute_off(self, each):
         def rule(state):
-            if state.mute_mode in MUTED_MODES:
+            if state.mute_mode in MUTED_MODES or not state.auto_mute:
                 assert not can_start_missed_ad(state)
             if state.flow == Flow.NONE:
                 assert bar_spec(state).flow.enabled == can_start_missed_ad(state)
@@ -156,3 +160,23 @@ class TestExamples:
     def test_plural(self):
         assert plural(1, "frame") == "1 frame"
         assert plural(2, "frame") == "2 frames"
+
+
+class TestSwitches:
+    def test_header_without_a_model(self):
+        assert header_status(MonitorState(monitoring=False)) == STATUS_NO_MODEL
+        assert header_status(MonitorState(monitoring=False, bulk_capture=True)) == STATUS_CAPTURING
+
+    def test_header_with_auto_mute_off(self):
+        assert header_status(MonitorState(auto_mute=False)) == STATUS_AUTO_MUTE_OFF
+
+    def test_waiting_for_the_extension_comes_first(self):
+        state = MonitorState(monitoring=False, bulk_capture=True, connected=False)
+        assert header_status(state) == STATUS_DISCONNECTED
+
+    def test_notices(self):
+        assert bar_spec(MonitorState(monitoring=False, bulk_capture=True)).notice == (
+            NO_MODEL_CAPTURING_TEXT)
+        assert bar_spec(MonitorState(monitoring=False)).notice == NO_MODEL_TEXT
+        assert bar_spec(MonitorState(auto_mute=False)).notice == AUTO_MUTE_OFF_TEXT
+

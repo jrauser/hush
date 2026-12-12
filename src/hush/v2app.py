@@ -47,11 +47,14 @@ from hush.monitor_session import MonitorSession
 from hush.review_window import ReviewWindow
 from hush.live_display import LiveDisplay
 from hush.monitor_bar import (
+    STATUS_AUTO_MUTE_OFF, STATUS_CAPTURING, STATUS_DISCONNECTED, STATUS_LIVE, STATUS_MUTED,
+    STATUS_NO_MODEL, STATUS_OVERRIDE,
     CANCEL_OVERRIDE_BUTTON_TEXT, MISSED_AD_BUTTON_TEXT, RETRAIN_BUTTON_TEXT,
     WRONG_MUTE_BUTTON_TEXT, ButtonSpec, Flow, MonitorState, bar_spec, header_status, plural,
 )
 from hush.mute_fsm import MuteMode
 from hush.selection import SelectionManager
+from hush.toggle_switch import ToggleSwitch
 from hush.remote_server import (
     CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
     CMD_MISSED_AD_START, CMD_PAUSE, CMD_RELABEL, CMD_RETRAIN, CMD_UNDO, CMD_WRONG_MUTE,
@@ -86,7 +89,6 @@ STRIP_MARGIN = 12
 STRIP_HEIGHT = STRIP_THUMB_H + 2 * STRIP_BORDER + 8
 HISTORY_SIZE = 150        # frames kept (5 min at 2 s); the phone shows all of them
 LIVE_DISPLAY_SIZE = 40    # newest frames shown in the desktop grid
-REMOTE_STATUS_NOT_MONITORING = "NOT MONITORING"
 RETRAIN_NOTES = "Retrained from Hush's Retrain button"
 MISSED_AD_CONTEXT_FRAMES = 4  # shown before a missed ad's start when the grid holds still
 TRAIN_STAGE_TEXT = {"extracting": "extracting features", "training": "cross-validating"}
@@ -97,23 +99,26 @@ CATCH_UP_DURATION_MS = 1000
 CATCH_UP_MAX_STEPS = 12
 SELECT_HINT = "Click, shift-click or drag to select, \u2318-click to add or remove"
 LEAVING_THUMB_NAME = "leaving"  # a strip tile fading out
-HEADER_INFO_FONT_PT = 15  # the line beside the status: last prediction and streaks
+NO_MODEL_HELP = (
+    "No model yet.\n\n"
+    "With Bulk capture on, frames from the stream are saved here as they arrive.\n"
+    "Label a few hundred of each kind in Review (\u23182), then train a model in "
+    "Window \u2192 Models (\u23183).")
+HEADER_INFO_FONT_PT = 15
+SWITCH_GAP = 18  # px before each labeled switch in the header  # the line beside the status: last prediction and streaks
 DEFAULT_MONITOR_INTERVAL = 2.0
 DEFAULT_BULK_INTERVAL = 7
 
 STATUS_STYLES = {
-    "LIVE": ("LIVE", "#2ecc71"),
-    "MUTED": ("MUTED", "#e74c3c"),
-    "OVERRIDE": ("OVERRIDE", "#e67e22"),
-    "PAUSED": ("PAUSED", "#e67e22"),
-    "DISCONNECTED": ("WAITING FOR EXTENSION", "#95a5a6"),
-    "NO MODEL": ("NO MODEL", "#e67e22"),
-    "CAPTURING": ("CAPTURING", "#3498db"),
-    "IDLE": ("IDLE", "#95a5a6"),
+    STATUS_LIVE: ("LIVE", "#2ecc71"),
+    STATUS_MUTED: ("MUTED", "#e74c3c"),
+    STATUS_OVERRIDE: ("OVERRIDE", "#e67e22"),
+    STATUS_AUTO_MUTE_OFF: ("AUTO MUTE OFF", "#e67e22"),
+    STATUS_DISCONNECTED: ("WAITING FOR EXTENSION", "#95a5a6"),
+    STATUS_NO_MODEL: ("NO MODEL", "#e67e22"),
+    STATUS_CAPTURING: ("CAPTURING", "#3498db"),
 }
 
-MODE_LIVE = "live"
-MODE_BULK = "bulk"
 
 
 
@@ -228,7 +233,6 @@ class HushApp(QMainWindow):
         self.resize(960, 540)
 
         self._store = LabelStore(args.db)
-        self._mode = MODE_LIVE
 
         # Selection manager (shared between modes)
         self._sel = SelectionManager(on_change=self._on_selection_changed)
@@ -252,11 +256,9 @@ class HushApp(QMainWindow):
         self._model_summary = ""  # active model's name and AUC, set on load
 
         # ── Bulk mode state ──────────────────────────────────────────────
-        self._bulk_capturing: bool = False
-        self._bulk_session_count: int = 0
-        self._bulk_capture_items: list[FrameResult] = []  # session-local list for stable grid
 
         self._model_path: str = ""
+        self._syncing_switches = False  # see _sync_switches
         self._review: Optional[ReviewWindow] = None  # opened from the Window menu
         self._models: Optional[ModelBrowser] = None   # likewise
 
@@ -290,8 +292,13 @@ class HushApp(QMainWindow):
             )
 
         # Monitoring and corrections; the window draws around it.
-        self._session = MonitorSession(self._server, interval_s=lambda: self.args.interval,
-                                       history_size=args.history_size)
+        self._session = MonitorSession(
+            self._server, self._store,
+            interval_s=lambda: self.args.interval,
+            bulk_interval_s=lambda: float(self.args.bulk_interval),
+            screenshot_dir=lambda: self.args.screenshot_dir,
+            history_size=args.history_size,
+        )
 
         # Override CLI arg defaults with any persisted settings
         self._load_persisted_settings()
@@ -299,16 +306,14 @@ class HushApp(QMainWindow):
         self._build_ui()
 
         # Use persisted model selection if available, fall back to CLI arg
-        saved_model = self._store.get_setting(KEY_ACTIVE_MODEL, '')
-        model_path = saved_model if saved_model and os.path.isfile(saved_model) else args.model
-        self._load_model(model_path)
+        if not args.no_model:
+            saved_model = self._store.get_setting(KEY_ACTIVE_MODEL, '')
+            model_path = saved_model if saved_model and os.path.isfile(saved_model) else args.model
+            self._load_model(model_path)
 
-        # If no model is available, open into Bulk Capture mode so the user
-        # can start collecting training data immediately.
+        # With no model yet, start collecting frames to label right away.
         if not self._session.pipeline:
-            self._mode = MODE_BULK
-            self._update_mode_buttons()
-            self._bulk_controls.setVisible(True)
+            self._set_bulk_capture(True)
 
         self._server.start()
         self._sync_remote()
@@ -344,66 +349,24 @@ class HushApp(QMainWindow):
         self._info_label.setStyleSheet("color: #95a5a6;")
         header_layout.addWidget(self._info_label, stretch=1)
 
-        # Mode button bar — both always visible, active one highlighted
-        mode_bar = QWidget()
-        mode_bar.setStyleSheet("background: transparent;")
-        mode_bar_layout = QHBoxLayout(mode_bar)
-        mode_bar_layout.setContentsMargins(0, 0, 0, 0)
-        mode_bar_layout.setSpacing(0)
-
-        self._live_btn = QPushButton("Live Monitoring")
-        self._live_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._live_btn.clicked.connect(self._switch_to_live)
-        mode_bar_layout.addWidget(self._live_btn)
-
-        self._bulk_btn = QPushButton("Training Data")
-        self._bulk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._bulk_btn.clicked.connect(self._switch_to_bulk)
-        mode_bar_layout.addWidget(self._bulk_btn)
-
-        header_layout.addWidget(mode_bar)
-        self._update_mode_buttons()
-
         self._build_menus()
 
-        # Pause / Start-Stop button
-        self._action_btn = QPushButton("\u23f8  Pause")
-        self._action_btn.setFont(QFont("Helvetica", 14))
-        self._action_btn.setStyleSheet(
-            "QPushButton { background: #2c3e50; color: white; "
-            "border: none; border-radius: 6px; padding: 6px 14px; }"
-            "QPushButton:hover { background: #34495e; }"
-        )
-        self._action_btn.clicked.connect(self._on_action_btn)
-        header_layout.addWidget(self._action_btn)
+        # The two switches, the same actions as in the Monitor menu.
+        self._bulk_label = QLabel()
+        self._bulk_label.setFont(QFont("Helvetica", HEADER_INFO_FONT_PT))
+        self._bulk_label.setStyleSheet("color: #5dade2;")
+        header_layout.addWidget(self._bulk_label)
+        for action in (self._auto_mute_action, self._bulk_capture_action):
+            header_layout.addSpacing(SWITCH_GAP)
+            label = QLabel(action.text())
+            label.setFont(QFont("Helvetica", HEADER_INFO_FONT_PT))
+            label.setStyleSheet("color: #ecf0f1;")
+            header_layout.addWidget(label)
+            switch = ToggleSwitch()
+            switch.follow(action)
+            header_layout.addWidget(switch)
 
         main_layout.addWidget(header)
-
-        # ── Bulk controls bar (hidden in Live mode) ──────────────────────
-        self._bulk_controls = QWidget()
-        self._bulk_controls.setStyleSheet("background: #d5d8dc;")
-        bc_layout = QHBoxLayout(self._bulk_controls)
-        bc_layout.setContentsMargins(12, 6, 12, 6)
-
-        hint = QLabel("Captured frames are labeled in Review (\u23182)")
-        hint.setStyleSheet("color: #566573;")
-        bc_layout.addWidget(hint)
-        bc_layout.addStretch()
-
-        bc_layout.addWidget(QLabel("Interval:"))
-        self._interval_spin = QSpinBox()
-        self._interval_spin.setRange(1, 60)
-        self._interval_spin.setValue(self.args.bulk_interval)
-        self._interval_spin.setSuffix("s")
-        self._interval_spin.setFixedWidth(80)
-        self._interval_spin.setMinimumHeight(30)
-        self._interval_spin.valueChanged.connect(self._on_interval_changed)
-        bc_layout.addWidget(self._interval_spin)
-
-        bc_layout.addStretch()
-
-        self._bulk_controls.setVisible(False)
-        main_layout.addWidget(self._bulk_controls)
 
         # ── Live controls bar (Monitor mode only) ────────────────────────
         self._live_controls = QWidget()
@@ -434,10 +397,8 @@ class HushApp(QMainWindow):
         self._retrain_btn = self._control_button(
             RETRAIN_BUTTON_TEXT, "#2980b9", lambda: self._run_correction(self._retrain))
         lc_layout.addWidget(self._retrain_btn)
-        self._live_controls.setVisible(False)
         main_layout.addWidget(self._live_controls)
         self._live_strip = LiveStrip()
-        self._live_strip.setVisible(False)
         main_layout.addWidget(self._live_strip)
 
         # ── Thumbnail grid ───────────────────────────────────────────────
@@ -476,12 +437,25 @@ class HushApp(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo)
 
     def _build_menus(self):
-        """Hush: Settings. Window: Monitor, Review, Models."""
+        """Hush: Settings. Monitor: the two switches. Window: Monitor, Review, Models."""
         settings = QAction("Settings\u2026", self)
         settings.setMenuRole(QAction.MenuRole.PreferencesRole)  # macOS puts it in the app menu
         settings.setShortcut(QKeySequence.StandardKey.Preferences)
         settings.triggered.connect(self._open_settings)
         self.menuBar().addMenu("Hush").addAction(settings)
+
+        monitor = self.menuBar().addMenu("Monitor")
+        self._auto_mute_action = QAction("Auto mute", self, checkable=True)
+        self._auto_mute_action.setShortcut(QKeySequence("Ctrl+Shift+M"))
+        self._auto_mute_action.setToolTip("Mute and unmute the tab from the model's predictions")
+        self._auto_mute_action.toggled.connect(self._set_auto_mute)
+        monitor.addAction(self._auto_mute_action)
+        self._bulk_capture_action = QAction("Bulk capture", self, checkable=True)
+        self._bulk_capture_action.setShortcut(QKeySequence("Ctrl+Shift+B"))
+        self._bulk_capture_action.setToolTip(
+            "Save a frame every few seconds to label later in Review")
+        self._bulk_capture_action.toggled.connect(self._set_bulk_capture)
+        monitor.addAction(self._bulk_capture_action)
 
         window = self.menuBar().addMenu("Window")
         for text, shortcut, slot in (("Monitor", "Ctrl+1", self._show_monitor),
@@ -527,39 +501,11 @@ class HushApp(QMainWindow):
     # ── Legend ─────────────────────────────────────────────────────────────────
 
     def _update_legend(self):
-        if self._mode == MODE_LIVE:
-            self._legend_label.setText(
-                f"{SELECT_HINT}  \u00b7  "
-                "A = ad   C = content   N = neither   X = ignore  \u00b7  "
-                "Z = zoom   Cmd+A = select all   Esc = deselect"
-            )
-        else:
-            self._legend_label.setText(
-                "Bulk Capture saves a frame every few seconds  \u00b7  "
-                "label them in Review (\u23182)  \u00b7  Z = zoom")
-
-    def _update_mode_buttons(self):
-        active_style = (
-            "QPushButton { background: #2980b9; color: white; "
-            "border: none; border-radius: 6px 0 0 6px; padding: 6px 14px; }"
-            "QPushButton:hover { background: #3498db; }"
+        self._legend_label.setText(
+            f"{SELECT_HINT}  \u00b7  "
+            "A = ad   C = content   N = neither   X = ignore  \u00b7  "
+            "Z = zoom   Cmd+A = select all   Esc = deselect"
         )
-        inactive_style = (
-            "QPushButton { background: #2c3e50; color: #95a5a6; "
-            "border: none; border-radius: 0 6px 6px 0; padding: 6px 14px; }"
-            "QPushButton:hover { background: #34495e; color: white; }"
-        )
-        # Swap border-radius depending on which is active
-        if self._mode == MODE_LIVE:
-            self._live_btn.setStyleSheet(active_style)
-            self._bulk_btn.setStyleSheet(inactive_style)
-        else:
-            self._live_btn.setStyleSheet(
-                inactive_style.replace("0 6px 6px 0", "6px 0 0 6px")
-            )
-            self._bulk_btn.setStyleSheet(
-                active_style.replace("6px 0 0 6px", "0 6px 6px 0")
-            )
 
     # ── Key bindings ──────────────────────────────────────────────────────────
 
@@ -573,13 +519,13 @@ class HushApp(QMainWindow):
         key = event.text().lower()
         label_map = {"a": "ad", "c": "content", "n": "neither", "x": "ignore"}
 
-        if key in label_map and self._mode == MODE_LIVE and self._session.missed_ad is not None:
+        if key in label_map and self._session.missed_ad is not None:
             self._on_label_key_while_bracketing(label_map[key])
         elif key in label_map and self._sel.count() > 0:
             self._relabel_selected(label_map[key])
-        elif key == "w" and self._mode == MODE_LIVE:
+        elif key == "w":
             self._run_correction(self._session.fix_wrong_mute)
-        elif key == "m" and self._mode == MODE_LIVE:
+        elif key == "m":
             self._on_missed_ad_key()
         elif key == "z":
             self._open_zoom_for_last_clicked()
@@ -593,7 +539,7 @@ class HushApp(QMainWindow):
 
     def _on_escape(self):
         """Esc or the Cancel / Resume button: drop a missed ad, clear the selection."""
-        if self._mode == MODE_LIVE and self._session.missed_ad is not None:
+        if self._session.missed_ad is not None:
             self._run_correction(self._session.cancel_missed_ad)
         self._sel.clear()
         self._render_grid()
@@ -611,69 +557,6 @@ class HushApp(QMainWindow):
         keys = self._visible_keys()
         self._sel.select_all(keys)
         self._render_grid()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self._mode == MODE_BULK:
-            self._render_grid()
-
-    # ── Mode switching ────────────────────────────────────────────────────────
-
-    def _switch_to_bulk(self):
-        if self._mode == MODE_BULK:
-            return
-        # Stop bulk capture if somehow running (shouldn't be, but defensive)
-        self._bulk_capturing = False
-        self._bulk_capture_items.clear()
-
-        # Tear down live state
-        self._teardown_live()
-
-        self._mode = MODE_BULK
-        self._sel.clear()
-        self._update_mode_buttons()
-        self._bulk_controls.setVisible(True)
-        self._update_legend()
-
-        # Tell extension to idle (bulk starts in stopped state)
-        if self._server.extension.connected:
-            self._server.set_mode("idle")
-
-        self._render_grid()
-        QTimer.singleShot(0, self._render_grid)
-        self._update_status()
-
-    def _switch_to_live(self):
-        if self._mode == MODE_LIVE:
-            return
-        # Stop bulk capture if running
-        if self._bulk_capturing:
-            self._bulk_capturing = False
-
-        self._mode = MODE_LIVE
-        self._sel.clear()
-        self._prev_n_placeholders = -1
-        self._grid_shown_ids = None
-        self._session.frame_count = len(self._session.history)  # sync phase with existing history
-        self._update_mode_buttons()
-        self._bulk_controls.setVisible(False)
-        self._update_legend()
-
-        # Fresh FSM + pipeline
-        self._teardown_live()
-        saved_model = self._store.get_setting('active_model_path', '')
-        model_path = saved_model if saved_model and os.path.isfile(saved_model) else self.args.model
-        self._load_model(model_path)
-
-        # Tell extension to start monitoring
-        if self._server.extension.connected and self._session.pipeline:
-            self._server.set_mode("active", interval_sec=self.args.interval)
-
-        self._render_grid()
-        # Deferred re-render: the scroll area may not have its final size yet
-        # after the bulk controls bar is hidden, so re-render once layout settles.
-        QTimer.singleShot(0, self._render_grid)
-        self._update_status()
 
     def _teardown_live(self):
         """Discard the monitor (model, history, temp files) and what the grid shows of it."""
@@ -785,12 +668,8 @@ class HushApp(QMainWindow):
             self._load_model(new_model)
 
         self.args.interval = float(settings.get(KEY_LIVE_INTERVAL, self.args.interval))
-        if (self._mode == MODE_LIVE and self._session.pipeline
-                and not self._session.pipeline.fsm.paused):
-            self._server.set_mode("active", interval_sec=self.args.interval)
-
         self.args.bulk_interval = int(settings.get(KEY_BULK_INTERVAL, self.args.bulk_interval))
-        self._interval_spin.setValue(self.args.bulk_interval)
+        self._sync_stream()
 
         self.args.mute_delay = int(settings.get(KEY_MUTE_DELAY, self.args.mute_delay))
         self.args.unmute_delay = int(settings.get(KEY_UNMUTE_DELAY, self.args.unmute_delay))
@@ -813,58 +692,74 @@ class HushApp(QMainWindow):
                 return
         self.args.screenshot_dir = path
 
-    # ── Action button (Pause/Resume in Live, Start/Stop in Bulk) ─────────────
+    # ── The switches and the stream ───────────────────────────────────────────
 
-    def _on_action_btn(self):
-        if self._mode == MODE_LIVE:
-            self._toggle_pause_live()
-        else:
-            self._toggle_capture_bulk()
-
-    def _toggle_pause_live(self):
-        if not self._session.pipeline:
+    def _set_auto_mute(self, on: bool):
+        """Auto mute (header, Monitor menu, or the phone): whether Hush mutes and unmutes."""
+        if self._syncing_switches or self._session.pipeline is None:
             return
-        if self._session.pipeline.fsm.paused:
-            self._session.pipeline.fsm.resume()
-            self._server.set_mode("active", interval_sec=self.args.interval)
-        else:
-            self._session.pipeline.fsm.pause()
-            self._server.set_mode("idle")
-        self._update_status()
-
-    def _toggle_capture_bulk(self):
-        if self._bulk_capturing:
-            self._bulk_capturing = False
-            self._server.set_mode("idle")
-        else:
-            if not self._server.extension.connected:
-                logger.warning("Cannot start capture: extension not connected")
-                return
-            self._bulk_capturing = True
-            self._bulk_capture_items.clear()
-            self._prev_n_placeholders = -1
-            interval = self._interval_spin.value()
-            self._server.set_mode("active", interval_sec=float(interval))
+        if on != self._session.auto_mute:
+            self._session.set_auto_mute(on)
+            if not on:
+                self._sel.clear()  # a missed ad, if any, was dropped
+        self._sync_switches()
+        self._sync_stream()
         self._render_grid()
         self._update_status()
 
-    def _on_interval_changed(self, value: int):
-        """Update capture interval while capturing."""
-        if self._mode == MODE_BULK and self._bulk_capturing:
-            self._server.set_mode("active", interval_sec=float(value))
+    def _toggle_auto_mute(self):
+        self._set_auto_mute(not self._session.auto_mute)
+
+    def _set_bulk_capture(self, on: bool):
+        """Bulk capture: whether frames are also saved for labeling later."""
+        if self._syncing_switches:
+            return
+        if on != self._session.bulk_capture:
+            self._session.set_bulk_capture(on)
+        self._sync_switches()
+        self._sync_stream()
+        self._update_status()
+
+    def _sync_switches(self):
+        """Show the switches' real state (one may have been refused or changed elsewhere).
+
+        Not by blocking the actions' signals: the header switches follow the
+        actions' `changed` signal. A flag stops the `toggled` handlers instead.
+        """
+        self._syncing_switches = True
+        try:
+            for action, on, enabled in (
+                    (self._auto_mute_action, self._session.auto_mute,
+                     self._session.pipeline is not None),
+                    (self._bulk_capture_action, self._session.bulk_capture, True)):
+                action.setChecked(on)
+                action.setEnabled(enabled)
+        finally:
+            self._syncing_switches = False
+
+    def _sync_stream(self):
+        """The one place that tells the extension whether, and how often, to send frames."""
+        if not self._server.extension.connected:
+            return
+        interval = self._session.wanted_interval()
+        if interval is None:
+            logger.info("Telling extension to stop capturing")
+            self._server.set_mode("idle")
+        else:
+            logger.info("Telling extension to capture every %.1fs", interval)
+            self._server.set_mode("active", interval_sec=interval)
 
     # ── Server callbacks (run on main thread via signals) ─────────────────────
 
     def _on_frame_received(self, frame_data: FrameData):
-        if self._mode == MODE_LIVE:
-            self._on_frame_live(frame_data)
-        else:
-            self._on_frame_bulk(frame_data)
+        self._on_frame_live(frame_data)
 
     def _on_frame_live(self, frame_data: FrameData):
         processed = self._session.process_frame(frame_data.image_bytes, frame_data.timestamp)
         if processed is None:
             return
+        if processed.saved:
+            self.training_data_changed.emit()
         old = processed.evicted
         if old is not None:
             if self._live_display.must_thaw_before_evicting(old):
@@ -877,61 +772,15 @@ class HushApp(QMainWindow):
         self._render_grid()
         self._update_status()
 
-    def _on_frame_bulk(self, frame_data: FrameData):
-        if not self._bulk_capturing:
-            return
-
-        # Save to screenshots/ with microsecond precision to avoid collisions
-        # from rapid captures (e.g. interval spinner taps).
-        from datetime import datetime
-        now = datetime.now()
-        fname = now.strftime("%Y%m%d_%H%M%S") + f"_{now.microsecond:06d}.jpg"
-        path = os.path.join(self.args.screenshot_dir, fname)
-        os.makedirs(self.args.screenshot_dir, exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(frame_data.image_bytes)
-
-        timestamp = frame_data.timestamp or now.isoformat()
-        try:
-            self._store.add_screenshot(path, timestamp, source="extension")
-        except Exception:
-            logger.warning("Duplicate frame dropped: %s", fname)
-            os.remove(path)
-            return
-        self._bulk_session_count += 1
-        self.training_data_changed.emit()
-
-        # Append to session-local list (not a full DB reload) so existing
-        # thumbnails don't shift. The capturing grid renders from this list.
-        self._bulk_capture_items.append(FrameResult(
-            path=path,
-            captured_at=timestamp,
-            pred_label=None,
-            prob_ad=None,
-            probs=None,
-            uncertain=False,
-            fsm_action=None,
-            relabeled=False,
-            user_label=None,
-        ))
-
-        self._render_grid()
-        self._update_status()
-
     def _on_override(self, muted: bool):
         self._session.manual_mute_changed(muted)
 
     def _on_connection_changed(self, connected: bool):
         logger.info("Extension %s", "connected" if connected else "disconnected")
-        if connected and self._mode == MODE_LIVE and self._session.pipeline:
-            logger.info(
-                "Telling extension to capture every %.1fs", self.args.interval
-            )
-            self._server.set_mode("active", interval_sec=self.args.interval)
-        elif not connected:
+        if connected:
+            self._sync_stream()
+        else:
             self._session.connection_lost()
-            if self._bulk_capturing:
-                self._bulk_capturing = False
         self._update_status()
 
     # ── Helpers for visible items ─────────────────────────────────────────────
@@ -941,12 +790,8 @@ class HushApp(QMainWindow):
         return self._live_display.visible(self._session.history)
 
     def _sel_key(self, result: FrameResult) -> str:
-        """Selection key for a frame.
-
-        Live frames are keyed by frame id because their first relabel moves
-        the file; Training Data frames never move, and their path is the DB key.
-        """
-        return result.frame_id if self._mode == MODE_LIVE else result.path
+        """Selection key for a frame: its id, which stays the same when labeling moves the file."""
+        return result.frame_id
 
     def _on_selection_changed(self):
         self._sync_live_display()
@@ -959,7 +804,7 @@ class HushApp(QMainWindow):
         with every frame, so the grid keeps running to show it. When the ad
         is over the grid holds still with the whole range in view.
         """
-        hold = (self._mode == MODE_LIVE and self._sel.count() > 0
+        hold = (self._sel.count() > 0
                 and not self._session.missed_ad_playing)
         if hold and not self._live_display.frozen:
             self._live_display.freeze(self._session.history, self._session.frame_count,
@@ -981,10 +826,7 @@ class HushApp(QMainWindow):
         self._catch_up_timer.start(CATCH_UP_DURATION_MS // steps)
 
     def _catch_up_step(self):
-        if self._mode == MODE_LIVE:
-            self._live_display.advance(self._session.history, self._catch_up_frames_per_step)
-        else:
-            self._live_display.finish_catching_up()
+        self._live_display.advance(self._session.history, self._catch_up_frames_per_step)
         if not self._live_display.catching_up:
             self._catch_up_timer.stop()
         self._render_grid()
@@ -999,11 +841,6 @@ class HushApp(QMainWindow):
 
     def _update_live_controls(self):
         """Show the Monitor controls bar and keep it in step with the app (see monitor_bar)."""
-        live = self._mode == MODE_LIVE
-        self._live_controls.setVisible(live)
-        self._live_strip.setVisible(live)
-        if not live:
-            return
         spec = bar_spec(self._monitor_state())
         for button, button_spec in (
                 (self._missed_ad_btn, spec.flow),
@@ -1026,7 +863,8 @@ class HushApp(QMainWindow):
             mute_mode=fsm.mode if fsm else MuteMode.UNMUTED,
             flow=self._session.flow,
             grid_held=self._live_display.frozen,
-            paused=fsm is not None and fsm.paused,
+            auto_mute=self._session.auto_mute,
+            bulk_capture=self._session.bulk_capture,
             connected=self._server.extension.connected,
             monitoring=fsm is not None,
             has_frames=bool(self._session.history),
@@ -1053,15 +891,11 @@ class HushApp(QMainWindow):
 
     def _visible_keys(self) -> list[str]:
         """Return ordered list of selection keys for currently visible items."""
-        if self._mode == MODE_LIVE:
-            return [r.frame_id for r in self._live_display_items()]
-        return [r.path for r in reversed(self._bulk_capture_items)]
+        return [r.frame_id for r in self._live_display_items()]
 
     def _visible_items(self) -> list[FrameResult]:
         """Return ordered list of FrameResult for currently visible items."""
-        if self._mode == MODE_LIVE:
-            return self._live_display_items()
-        return list(reversed(self._bulk_capture_items))
+        return self._live_display_items()
 
     # ── Grid rendering ────────────────────────────────────────────────────────
 
@@ -1077,10 +911,7 @@ class HushApp(QMainWindow):
             w.deleteLater()
         self._grid_children.clear()
 
-        if self._mode == MODE_LIVE:
-            self._render_live_grid()
-        else:
-            self._render_bulk_capturing_grid()
+        self._render_live_grid()
 
     def _render_live_grid(self):
         """Live mode: newest at top, fill right-to-left, slide-down animation.
@@ -1090,13 +921,8 @@ class HushApp(QMainWindow):
         sideways. A new placeholder row (with slide-down animation) is created
         only when the previous row is completely full.
         """
-        if not self._session.pipeline:
-            msg = QLabel(
-                "No model loaded.\n\n"
-                "Go to Training Data, capture at least a hundred frames of each "
-                "type, and label them.\n"
-                "Then use Train Model to train a classifier and come back here."
-            )
+        if not self._session.pipeline and not self._session.history:
+            msg = QLabel(NO_MODEL_HELP)
             msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
             msg.setWordWrap(True)
             msg.setFont(QFont("Helvetica", 14))
@@ -1212,82 +1038,11 @@ class HushApp(QMainWindow):
                 self._scroll_area.ensureWidgetVisible(widget)
                 return
 
-    def _render_bulk_capturing_grid(self):
-        """Bulk Capture while capturing: same fill-right-to-left as live mode.
-
-        Uses _bulk_capture_items (session-local append-only list) instead of
-        the full DB so that existing thumbnails never shift when a new frame
-        arrives. Items are reversed for display (newest first, closest to
-        placeholders) — identical to live mode's reversed(self._session.history).
-        """
-        grid_width = max(self._scroll_area.viewport().width(), 600)
-        n_cols = max(1, (grid_width - GRID_MARGIN * 2) // CELL_W)
-
-        # Reversed so newest is first (index 0), matching live mode.
-        # New frames append to _bulk_capture_items, so they appear at
-        # index 0 after reversal and fill the rightmost placeholder.
-        items = list(reversed(self._bulk_capture_items))
-        n = len(items)
-
-        if n == 0:
-            total_cells = n_cols
-        elif n % n_cols == 0:
-            total_cells = n
-        else:
-            total_cells = ((n - 1) // n_cols + 1) * n_cols
-        n_placeholders = total_cells - n
-
-        slide_down = (
-            self._prev_n_placeholders == 0
-            and n_placeholders > 0
-            and n > 1
-        )
-        self._prev_n_placeholders = n_placeholders
-
-        n_rows = max(1, math.ceil(total_cells / n_cols))
-        self._grid_surface.setMinimumHeight(
-            GRID_MARGIN * 2 + n_rows * CELL_H
-        )
-
-        for cell in range(total_cells):
-            row, col = divmod(cell, n_cols)
-            x = GRID_MARGIN + col * CELL_W
-            y = GRID_MARGIN + row * CELL_H
-
-            if cell < n_placeholders:
-                widget = PlaceholderThumb(parent=self._grid_surface)
-                widget.move(x, y)
-            else:
-                item_idx = cell - n_placeholders
-                result = items[item_idx]
-                widget = FrameThumb(
-                    result, idx=item_idx,
-                    selected=self._sel.is_selected(self._sel_key(result)),
-                    parent=self._grid_surface,
-                )
-                self._tiles.attach(widget)
-
-                if slide_down:
-                    start = QPoint(x, y - CELL_H)
-                    widget.move(start)
-                    anim = QPropertyAnimation(widget, b"pos")
-                    anim.setDuration(SLIDE_DURATION_MS)
-                    anim.setStartValue(start)
-                    anim.setEndValue(QPoint(x, y))
-                    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-                    anim.start()
-                    self._animations.append(anim)
-                else:
-                    widget.move(x, y)
-
-            widget.show()
-            self._grid_children.append(widget)
-
     # ── Thumbnail click handling ──────────────────────────────────────────────
 
     def _on_thumb_clicked(self, idx: int, shift: bool = False, toggle: bool = False):
         """A press on a tile: click, shift-click or ⌘-click (see SelectionManager)."""
-        in_missed_ad = self._mode == MODE_LIVE and self._session.missed_ad is not None
+        in_missed_ad = self._session.missed_ad is not None
         # A missed ad is one unbroken block, so ⌘ acts like a plain click there.
         self._sel.click(idx, self._visible_keys(), shift=shift,
                         toggle=toggle and not in_missed_ad)
@@ -1299,7 +1054,7 @@ class HushApp(QMainWindow):
         self._after_user_selection()
 
     def _after_user_selection(self):
-        if self._mode == MODE_LIVE and self._session.missed_ad is not None:
+        if self._session.missed_ad is not None:
             self._missed_ad_follows_selection()
         # In place, not a rebuild: a drag needs the pressed tile to stay alive.
         show_selection(self._grid_children, lambda r: self._sel.is_selected(self._sel_key(r)))
@@ -1330,8 +1085,7 @@ class HushApp(QMainWindow):
         if self._sel.count() == 0:
             return
 
-        if self._mode == MODE_LIVE:  # captured frames are labeled in Review
-            self._relabel_selected_live(label)
+        self._relabel_selected_live(label)
 
     def _relabel_selected_live(self, label: str):
         """Relabel selected frames in Live mode — save to screenshots/ and DB."""
@@ -1347,8 +1101,7 @@ class HushApp(QMainWindow):
 
     def _undo(self):
         """Undo the last correction (Ctrl+Z); Review has its own undo."""
-        if self._mode == MODE_LIVE:
-            self._run_correction(self._session.undo_correction)
+        self._run_correction(self._session.undo_correction)
 
     # ── Zoom ──────────────────────────────────────────────────────────────────
 
@@ -1384,18 +1137,15 @@ class HushApp(QMainWindow):
             return
         item = items[idx]
 
-        if self._mode == MODE_LIVE and self._session.pipeline:
-            self._session.pipeline.relabel_frames([item], label)
+        if self._session.pipeline:
+            self._session.relabel_frames([item], label)  # undoable, like any relabel
             self.training_data_changed.emit()
         self._render_grid()
 
     # ── Status display ────────────────────────────────────────────────────────
 
     def _update_status(self):
-        if self._mode == MODE_LIVE:
-            self._update_status_live()
-        else:
-            self._update_status_bulk()
+        self._update_status_live()
         self._update_live_controls()
         if self._sandbox_bar:
             self._sandbox_bar.show_muted(self._server.extension.muted)
@@ -1437,11 +1187,8 @@ class HushApp(QMainWindow):
     def _publish_remote(self):
         if not self._remote:
             return
-        if self._mode == MODE_LIVE:
-            status = self._live_status_key()
-            status_text = STATUS_STYLES[status][0]
-        else:
-            status, status_text = REMOTE_STATUS_NOT_MONITORING, REMOTE_STATUS_NOT_MONITORING
+        status = self._live_status_key()
+        status_text = STATUS_STYLES[status][0]
         self._remote.publish(RemoteSnapshot.from_monitor(
             status=status,
             status_text=status_text,
@@ -1458,7 +1205,7 @@ class HushApp(QMainWindow):
         handlers = {
             CMD_WRONG_MUTE: self._session.fix_wrong_mute,
             CMD_UNDO: self._session.undo_correction,
-            CMD_PAUSE: self._toggle_pause_live,
+            CMD_PAUSE: self._toggle_auto_mute,
             CMD_RELABEL: self._session.relabel_frame_by_id,
             CMD_MISSED_AD_START: self._session.start_missed_ad,
             CMD_MISSED_AD_END: self._session.end_missed_ad,
@@ -1480,7 +1227,7 @@ class HushApp(QMainWindow):
         Afterwards the grid, the desktop status and the phone all refresh.
         Returns whether the action ran.
         """
-        if self._mode != MODE_LIVE or not self._session.pipeline:
+        if not self._session.pipeline:
             logger.info("Ignoring %s: not monitoring", getattr(action, "__name__", action))
             return False
         had_missed_ad = self._session.missed_ad is not None
@@ -1569,30 +1316,10 @@ class HushApp(QMainWindow):
         self._status_label.setText(text)
         self._status_label.setStyleSheet(f"color: {color};")
 
-        # Action button — disabled when there is no model
-        if not self._session.pipeline:
-            self._action_btn.setText("\u23f8  Pause")
-            self._action_btn.setEnabled(False)
-            self._action_btn.setStyleSheet(
-                "QPushButton { background: #2c3e50; color: #95a5a6; "
-                "border: none; border-radius: 6px; padding: 6px 14px; }"
-            )
-        elif self._session.pipeline.fsm.paused:
-            self._action_btn.setEnabled(True)
-            self._action_btn.setText("\u25b6  Resume")
-            self._action_btn.setStyleSheet(
-                "QPushButton { background: #c0392b; color: white; "
-                "border: none; border-radius: 6px; padding: 6px 14px; }"
-                "QPushButton:hover { background: #e74c3c; }"
-            )
-        else:
-            self._action_btn.setEnabled(True)
-            self._action_btn.setText("\u23f8  Pause")
-            self._action_btn.setStyleSheet(
-                "QPushButton { background: #2c3e50; color: white; "
-                "border: none; border-radius: 6px; padding: 6px 14px; }"
-                "QPushButton:hover { background: #34495e; }"
-            )
+        bulk = self._session.bulk_capture
+        self._bulk_label.setText(
+            f"Bulk capturing \u00b7 {plural(self._session.saved_count, 'frame')}" if bulk else "")
+        self._sync_switches()
 
         # Info label
         if self._session.pipeline and self._session.history:
@@ -1626,49 +1353,6 @@ class HushApp(QMainWindow):
                          f"{self._session.last_correction.label} \u00b7 Ctrl+Z to undo")
         return "".join(f"  \u00b7  {p}" for p in parts)
 
-    def _update_status_bulk(self):
-        if not self._server.extension.connected:
-            state_key = "DISCONNECTED"
-        elif self._bulk_capturing:
-            state_key = "CAPTURING"
-        else:
-            state_key = "IDLE"
-
-        text, color = STATUS_STYLES[state_key]
-        self._status_label.setText(text)
-        self._status_label.setStyleSheet(f"color: {color};")
-
-        # Action button
-        connected = self._server.extension.connected
-        if self._bulk_capturing:
-            self._action_btn.setEnabled(True)
-            self._action_btn.setText("\u25a0  Stop Capture")
-            self._action_btn.setStyleSheet(
-                "QPushButton { background: #c0392b; color: white; "
-                "border: none; border-radius: 6px; padding: 6px 14px; }"
-                "QPushButton:hover { background: #e74c3c; }"
-            )
-        elif connected:
-            self._action_btn.setEnabled(True)
-            self._action_btn.setText("\u25b6  Bulk Capture")
-            self._action_btn.setStyleSheet(
-                "QPushButton { background: #27ae60; color: white; "
-                "border: none; border-radius: 6px; padding: 6px 14px; }"
-                "QPushButton:hover { background: #2ecc71; }"
-            )
-        else:
-            self._action_btn.setEnabled(False)
-            self._action_btn.setText("\u25b6  Bulk Capture")
-            self._action_btn.setStyleSheet(
-                "QPushButton { background: #27ae60; color: #a8d5b5; "
-                "border: none; border-radius: 6px; padding: 6px 14px; }"
-            )
-
-        self._info_label.setText(f"Session: {plural(self._bulk_session_count, 'frame')} captured")
-        conn = "Connected" if self._server.extension.connected else "Disconnected"
-        self._statusbar.showMessage(
-            f"Extension: {conn}  \u00b7  Label captured frames in Review (\u23182)")
-
     # ── Cleanup ───────────────────────────────────────────────────────────────
 
     def closeEvent(self, event):
@@ -1688,7 +1372,7 @@ def enter_sandbox(args):
     Raises SandboxPathError if any write path ends up outside the sandbox.
     """
     real_model = read_setting(args.db, KEY_ACTIVE_MODEL)
-    if real_model and os.path.isfile(real_model):
+    if real_model and os.path.isfile(real_model) and not args.no_model:
         args.model = real_model
     paths = SandboxPaths.create()
     args.db = paths.db
@@ -1700,7 +1384,8 @@ def enter_sandbox(args):
     logger.warning("SANDBOX:   database    %s", args.db)
     logger.warning("SANDBOX:   screenshots %s", args.screenshot_dir)
     logger.warning("SANDBOX:   models      %s", args.models_dir)
-    logger.warning("SANDBOX: starting model %s (read only)", args.model)
+    logger.warning("SANDBOX: starting model %s",
+                   "none (--no-model)" if args.no_model else f"{args.model} (read only)")
 
 
 def main():
@@ -1748,6 +1433,11 @@ def main():
     parser.add_argument(
         "--screenshot-dir", default="screenshots", dest="screenshot_dir",
         help="Where to save screenshots (default: screenshots/)",
+    )
+    parser.add_argument(
+        "--no-model", action="store_true", dest="no_model",
+        help="Start without a model, as on a first run: Bulk capture on, Auto mute "
+             "unavailable. Useful with --sandbox to try collecting frames.",
     )
     parser.add_argument(
         "--sandbox", action="store_true",

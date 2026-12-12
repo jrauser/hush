@@ -12,29 +12,37 @@ import numpy as np
 import pytest
 
 from hush.corrections import EDGE_START, frames_for_seconds
-from hush.monitor_session import WRONG_MUTE_HOLD_S, MonitorSession
+from hush.monitor_session import WRONG_MUTE_HOLD_S, MonitorSession, stream_interval
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes
 
 AD = [0.95, 0.03, 0.02]
 CONTENT = [0.03, 0.95, 0.02]
 INTERVAL_S = 2.0
+BULK_INTERVAL_S = 7.0
 HOLD_FRAMES = frames_for_seconds(WRONG_MUTE_HOLD_S, INTERVAL_S)
 
 
 class Harness:
     """A session, its audio, and a way to feed it frames with given predictions."""
 
-    def __init__(self, history_size=150):
+    def __init__(self, history_size=150, screenshot_dir="shots"):
         self.audio = MagicMock()
         self.interval_s = INTERVAL_S
-        self.session = MonitorSession(self.audio, interval_s=lambda: self.interval_s,
-                                      history_size=history_size)
-        self.session.pipeline = make_fake_pipeline(mute_delay=2, unmute_delay=3)
+        self.bulk_interval_s = BULK_INTERVAL_S
+        pipeline = make_fake_pipeline(mute_delay=2, unmute_delay=3)
+        self.session = MonitorSession(
+            self.audio, pipeline.store, interval_s=lambda: self.interval_s,
+            bulk_interval_s=lambda: self.bulk_interval_s,
+            screenshot_dir=lambda: screenshot_dir, history_size=history_size)
+        self.session.pipeline = pipeline
+        self.clock = 0.0  # seconds, advanced by one capture interval per frame
 
     def feed(self, *probs_per_frame):
         for probs in probs_per_frame:
-            self.session.pipeline._clf.predict_proba.return_value = np.array([probs])
-            self.session.process_frame(make_jpeg_bytes(), "")
+            if self.session.pipeline is not None:
+                self.session.pipeline._clf.predict_proba.return_value = np.array([probs])
+            self.session.process_frame(make_jpeg_bytes(), "", now=self.clock)
+            self.clock += self.session.wanted_interval() or self.interval_s
         return list(self.session.history)
 
     @property
@@ -68,9 +76,7 @@ class TestFrames:
         processed = h.session.process_frame(make_jpeg_bytes(), "")
         assert processed.evicted is first
 
-    def test_nothing_without_a_model_or_while_paused(self, h):
-        h.fsm.pause()
-        assert h.session.process_frame(make_jpeg_bytes(), "") is None
+    def test_nothing_without_a_model_unless_bulk_capturing(self, h):
         h.session.pipeline = None
         assert h.session.process_frame(make_jpeg_bytes(), "") is None
 
@@ -308,3 +314,114 @@ class TestMissedAd:
         assert h.session.flow.name == "AD_PLAYING" and h.session.missed_ad_playing
         h.session.end_missed_ad()
         assert h.session.flow.name == "AD_OVER" and not h.session.missed_ad_playing
+
+
+# ── Auto mute and Bulk capture (10 Phase 4) ───────────────────────────────────
+
+class TestStreamInterval:
+    @pytest.mark.parametrize("auto_mute, bulk, expected", [
+        (False, False, None), (True, False, 2.0), (False, True, 7.0), (True, True, 2.0)])
+    def test_the_faster_of_what_the_switches_ask_for(self, auto_mute, bulk, expected):
+        assert stream_interval(auto_mute, bulk, monitor_s=2.0, bulk_s=7.0) == expected
+
+
+def _rows(h):
+    return h.session.pipeline.store.get_all() if h.session.pipeline else h.store.get_all()
+
+
+class TestBulkCapture:
+    def test_saves_about_every_bulk_interval_alongside_auto_mute(self, h):
+        h.session.set_bulk_capture(True)
+        frames = h.feed(*[CONTENT] * 10)  # one every 2 s
+        saved = [i for i, f in enumerate(frames) if f.saved]
+        assert saved == [0, 3, 6, 9]  # every 6 s: within half a capture interval of 7 s
+        assert h.session.saved_count == 4
+        assert len(_rows(h)) == 4
+
+    def test_saves_every_frame_when_it_alone_sets_the_pace(self, h):
+        h.session.set_auto_mute(False)
+        h.session.set_bulk_capture(True)
+        assert h.session.wanted_interval() == BULK_INTERVAL_S
+        frames = h.feed(*[CONTENT] * 4)
+        assert all(f.saved for f in frames)
+
+    def test_saved_frames_are_classified_and_kept_when_they_age_out(self):
+        h = Harness(history_size=2)
+        h.session.set_bulk_capture(True)
+        first = h.feed(AD)[0]
+        assert first.saved and first.pred_label == "ad"
+        h.feed(CONTENT, CONTENT)
+        assert os.path.exists(first.path)  # a temp frame would be deleted here
+
+    def test_turning_it_on_again_restarts_the_count(self, h):
+        h.session.set_bulk_capture(True)
+        h.feed(CONTENT)
+        h.session.set_bulk_capture(False)
+        h.session.set_bulk_capture(True)
+        assert h.session.saved_count == 0
+
+    def test_labeling_a_saved_frame_adds_no_second_copy(self, h):
+        h.session.set_bulk_capture(True)
+        frame = h.feed(CONTENT)[0]
+        h.session.relabel_frames([frame], "ad")
+        assert len(_rows(h)) == 1
+        assert _rows(h)[0]["label"] == "ad"
+
+    def test_undoing_a_label_keeps_the_saved_frame(self, h):
+        h.session.set_bulk_capture(True)
+        frame = h.feed(CONTENT)[0]
+        h.session.relabel_frames([frame], "ad")
+        h.session.undo_correction()
+        assert frame.saved and not frame.relabeled
+        assert os.path.exists(frame.path)
+        assert [r["label"] for r in _rows(h)] == [None]
+
+
+class TestWithoutAModel:
+    def test_frames_are_saved_and_shown_without_a_prediction(self, tmp_path):
+        h = Harness(screenshot_dir=str(tmp_path / "shots"))
+        h.store = h.session.pipeline.store
+        h.session.pipeline = None
+        h.session.set_bulk_capture(True)
+        frames = h.feed(None, None)
+        assert all(f.saved and f.pred_label is None for f in frames)
+        assert all(os.path.dirname(f.path) == str(tmp_path / "shots") for f in frames)
+        assert len(h.store.get_all()) == 2
+        assert not h.session.auto_mute
+
+
+class TestAutoMute:
+    def test_off_still_classifies_but_never_mutes(self, h):
+        h.session.set_auto_mute(False)
+        h.session.set_bulk_capture(True)  # keeps frames coming
+        frames = h.feed(AD, AD, AD)
+        assert all(f.pred_label == "ad" for f in frames)
+        h.audio.mute.assert_not_called()
+
+    def test_turning_it_off_unmutes(self, h):
+        h.feed(AD, AD)
+        h.session.set_auto_mute(False)
+        h.audio.unmute.assert_called_once()
+        assert not h.fsm.muted
+
+    def test_turning_it_off_drops_a_missed_ad(self, h):
+        h.feed(*[CONTENT] * 5)
+        h.session.start_missed_ad()
+        h.session.set_auto_mute(False)
+        assert h.session.missed_ad is None
+        h.audio.unmute.assert_called_once()
+
+    def test_turning_it_back_on_starts_fresh(self, h):
+        h.feed(AD, AD)
+        h.session.set_auto_mute(False)
+        h.session.set_auto_mute(True)
+        assert h.session.auto_mute and not h.fsm.muted
+        h.audio.reset_mock()
+        h.feed(AD, AD)
+        h.audio.mute.assert_called_once()
+
+    def test_no_model_means_no_auto_mute(self, h):
+        h.session.pipeline = None
+        h.session.set_auto_mute(True)
+        assert not h.session.auto_mute
+
