@@ -20,7 +20,8 @@ from hush.remote_server import (
     TRAINING_DONE, TRAINING_FAILED, TRAINING_RUNNING, RemoteTraining,
 )
 from hush.corrections import frames_for_seconds
-from hush.v2app import MODE_BULK, MODE_LIVE, WRONG_MUTE_HOLD_S, HushApp
+from hush.live_display import LiveDisplay
+from hush.v2app import LIVE_DISPLAY_SIZE, MODE_BULK, MODE_LIVE, WRONG_MUTE_HOLD_S, HushApp
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes
 
 AD = [0.95, 0.03, 0.02]
@@ -37,6 +38,7 @@ class FakeApp:
     _undo_correction = HushApp._undo_correction
     _relabel_frame_by_id = HushApp._relabel_frame_by_id
     _can_start_missed_ad = HushApp._can_start_missed_ad
+    _monitor_state = HushApp._monitor_state
     _start_missed_ad = HushApp._start_missed_ad
     _end_missed_ad = HushApp._end_missed_ad
     _nudge_missed_ad = HushApp._nudge_missed_ad
@@ -75,6 +77,7 @@ class FakeApp:
         self._select_missed_ad = MagicMock()  # no desktop grid here
         self._sel = MagicMock()
         self._sync_live_display = MagicMock()
+        self._live_display = LiveDisplay(LIVE_DISPLAY_SIZE)
         self._update_status = MagicMock()
         self._toggle_pause_live = MagicMock()
 

@@ -1,6 +1,6 @@
 # Desktop Corrections — Plan
 
-**Status:** IN PROGRESS. Phases 1–3 built and verified in the sandbox (Phase 1 also on a live stream); Phase 4 (instructions, a live strip, a bar that changes with each step) built; Phase 5 (a longer hold after Wrong mute) built. Then a live-stream check before merging to `main`.
+**Status:** IN PROGRESS. Phases 1–3 built and verified in the sandbox (Phase 1 also on a live stream); Phase 4 (instructions, a live strip, a bar that changes with each step) built; Phase 5 (a longer hold after Wrong mute) and Phase 6 (named states, bar derived from them) built. Then a live-stream check before merging to `main`.
 
 ---
 
@@ -254,6 +254,28 @@ So the two mistakes cost differently right after a Wrong mute. Ending the hold t
 
 - `MuteFSM.hold_unmuted`: ignores ad runs; a content run shorter than the hold doesn't end it; one that's long enough does; a later manual unmute still uses `unmute_delay`; the stats.
 - Wrong mute while muted and after Hush unmuted both start the hold, with the run from the interval; the end of a hold is logged.
+
+## Phase 6 — Named states, and a bar derived from them
+
+Phase 5's "stuck override" bug wasn't stale UI: the bar was rebuilt from current state every time. It was an incomplete list of cases. The header asked "any override?", the bar asked "a Wrong-mute override?", each derived from flags in its own if/else chain, and nothing checked they agreed or that every state had something on screen. This phase makes that class of bug hard to write and easy to catch. No intended change in behavior.
+
+- **`MuteFSM.mode`, a `MuteMode` enum**: `UNMUTED`, `MUTED`, `OVERRIDE_AFTER_UNMUTE`, `OVERRIDE_AFTER_WRONG_MUTE`, `OVERRIDE_AFTER_MUTE`. It replaces the `muted` / `override` / `_override_is_muted` flags, which become read-only properties derived from it, so nonsense combinations can't exist. `hold` (the stats) is present exactly in `OVERRIDE_AFTER_WRONG_MUTE`. `paused` stays separate (it freezes whatever the mode is) and becomes public.
+- **New Qt-free `src/hush/monitor_bar.py`.** `MonitorState` is a frozen snapshot of everything the bar and header depend on: the mute mode, paused, connected, the missed-ad step (`Flow.NONE`, `AD_PLAYING`, `AD_OVER`), grid held, and a few facts (monitoring, has frames, Wrong mute available, training, override seconds left, missed-ad frame count). Pure functions derive from it: `bar_spec(state) -> BarSpec` (each button's text, visibility, enabled and tooltip, and the notice), `header_status(state)`, and `can_start_missed_ad(state)`. The bar texts move there too.
+- **`HushApp`** builds the state in one method (`_monitor_state`) and applies the spec (`_update_live_controls` shrinks to applying it). The header, the phone's status and `_can_start_missed_ad` use the same functions, so they can't disagree.
+- **Not a framework.** No `QStateMachine`: an enum, a snapshot, and pure functions are enough and stay readable.
+
+### Tests
+
+- `test_monitor_bar.py` walks **every combination** of mute mode × flow × grid held × paused × the booleans, and checks rules rather than examples:
+  - every state other than plain monitoring shows a notice;
+  - whenever the header says OVERRIDE outside a missed ad, the bar offers Cancel override (unmuted overrides) or says it ends when you unmute (a manual mute);
+  - the Esc button shows exactly when a missed ad is open or the grid is held, and reads Cancel during a missed ad;
+  - Ad over shows only while the ad plays, Mark as ad only after Ad over;
+  - Wrong mute is hidden during a missed ad and enabled only when available;
+  - Retrain is disabled during a missed ad or training;
+  - without a model, no button is enabled;
+  - Missed ad can start only when not muted.
+- `MuteFSM` tests check `mode` alongside the existing assertions; the existing app and phone tests carry over unchanged as the safety net.
 
 ---
 

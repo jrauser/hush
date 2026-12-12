@@ -1,5 +1,7 @@
+import pytest
+
 from hush.mute_fsm import (
-    HOLD_ENDED_BY_CONTENT, HOLD_ENDED_BY_MANUAL_MUTE, HOLD_ENDED_BY_USER, MuteFSM,
+    HOLD_ENDED_BY_CONTENT, HOLD_ENDED_BY_MANUAL_MUTE, HOLD_ENDED_BY_USER, MuteFSM, MuteMode,
 )
 
 
@@ -336,3 +338,43 @@ class TestAnyOverride:
         assert fsm.override_frames_remaining() == 0
         fsm.cancel_override()
         assert fsm.override and fsm.muted
+
+
+class TestModes:
+    """One named mode; muted and override are views of it."""
+
+    def test_each_transition_lands_in_the_named_mode(self):
+        fsm = MuteFSM(mute_delay=2, unmute_delay=3)
+        assert fsm.mode == MuteMode.UNMUTED
+        fsm.update('ad')
+        fsm.update('ad')
+        assert fsm.mode == MuteMode.MUTED
+        fsm.update('ad', user_unmuted=True)
+        assert fsm.mode == MuteMode.OVERRIDE_AFTER_UNMUTE
+        fsm.update('content', user_muted=True)
+        assert fsm.mode == MuteMode.OVERRIDE_AFTER_MUTE
+        fsm.hold_unmuted(5)
+        assert fsm.mode == MuteMode.OVERRIDE_AFTER_WRONG_MUTE
+        fsm.cancel_override()
+        assert fsm.mode == MuteMode.UNMUTED
+
+    @pytest.mark.parametrize("mode, muted, override", [
+        (MuteMode.UNMUTED, False, False),
+        (MuteMode.MUTED, True, False),
+        (MuteMode.OVERRIDE_AFTER_UNMUTE, False, True),
+        (MuteMode.OVERRIDE_AFTER_WRONG_MUTE, False, True),
+        (MuteMode.OVERRIDE_AFTER_MUTE, True, True),
+    ])
+    def test_views_follow_the_mode(self, mode, muted, override):
+        fsm = MuteFSM()
+        fsm.mode = mode
+        assert (fsm.muted, fsm.override) == (muted, override)
+
+    def test_hold_stats_exist_exactly_after_a_wrong_mute(self):
+        fsm = MuteFSM(mute_delay=2, unmute_delay=3)
+        fsm.hold_unmuted(2)
+        assert fsm.hold is not None
+        for label in ('content', 'content'):
+            fsm.update(label)
+        assert fsm.mode == MuteMode.UNMUTED and fsm.hold is None
+

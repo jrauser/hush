@@ -175,3 +175,11 @@ The caption's "✓ corrected" mark and the badge's check are the same symbol; th
 - Now `_fixable_mute_episode()` returns the episode only while Hush is muted or within 5 s of its own unmute (counted in frames × interval; the first frame after the episode is the unmute). The bar, the W key and the phone's `can_fix_mute` all use it.
 - Not a bug the "every combination" refactor discussed earlier would catch: it was a policy question, not an inconsistency.
 - Tests: available 4 s after an unmute, not 6 s after (and W then does nothing), and however long Hush stays muted. 451 tests.
+
+## Phase 6: named states, and a bar derived from them (2026-12-12)
+
+- `MuteFSM.mode` (`MuteMode`) replaces the `muted` / `override` / `_override_is_muted` flags; those are now read-only properties, so no caller changed except one mock in a test. `paused` became public (the app was reading `fsm._paused` in five places). `OVERRIDE_MODES`, `UNMUTED_OVERRIDES` and `MUTED_MODES` name the groups the bar and the logic care about.
+- New `monitor_bar.py`: `MonitorState`, `bar_spec`, `header_status`, `can_start_missed_ad`, the bar's texts, and `plural`. `HushApp._monitor_state()` is the one place the snapshot is built; `_update_live_controls`, `_live_status_key` (header and phone) and `_can_start_missed_ad` all go through it. Removed: `_override_notice`, `_missed_ad_notice`, `_flow_button_text`, and per-button tooltips at construction.
+- All 451 existing tests passed unchanged after each step, which was the safety net for "no visible change". Screenshots of seven bar states matched the previous ones.
+- `test_monitor_bar.py` builds every combination (5 mute modes × 3 missed-ad steps × 7 yes/no facts = 1,920 states) and checks 11 rules; each rule loops over all states and names the first one that breaks it, so it's 11 tests, not 21,000. **Checked against the original bug:** making Cancel override appear only after a Wrong mute fails two rules, naming the "override after unmute" state.
+- 474 tests.

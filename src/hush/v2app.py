@@ -45,7 +45,12 @@ from hush.corrections import MissedAdRange, frames_for_seconds, last_mute_episod
 from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult, load_model
 from hush.label_store import LabelStore, read_setting
 from hush.live_display import LiveDisplay
-from hush.mute_fsm import HoldStats
+from hush.monitor_bar import (
+    CANCEL_OVERRIDE_BUTTON_TEXT, MISSED_AD_BUTTON_TEXT, RETRAIN_BUTTON_TEXT,
+    WRONG_MUTE_BUTTON_TEXT, ButtonSpec, Flow, MonitorState, bar_spec, can_start_missed_ad,
+    header_status, plural,
+)
+from hush.mute_fsm import HoldStats, MuteMode
 from hush.selection import SelectionManager
 from hush.remote_server import (
     CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
@@ -109,29 +114,6 @@ HISTORY_SIZE = 150        # frames kept (5 min at 2 s); the phone shows all of t
 LIVE_DISPLAY_SIZE = 40    # newest frames shown in the desktop grid
 REMOTE_STATUS_NOT_MONITORING = "NOT MONITORING"
 RETRAIN_NOTES = "Retrained from Hush's Retrain button"
-# The first button of the Monitor bar steps through the missed-ad flow.
-MISSED_AD_BUTTON_TEXT = "Missed ad (M)"
-AD_OVER_BUTTON_TEXT = "Ad over (M)"
-MARK_AS_AD_BUTTON_TEXT = "Mark as ad (A)"
-FLOW_BUTTON_TOOLTIPS = {
-    MISSED_AD_BUTTON_TEXT: "Mute now and start marking an ad Hush missed",
-    AD_OVER_BUTTON_TEXT: "The ad is over: unmute, then check which frames it covered",
-    MARK_AS_AD_BUTTON_TEXT: "Label the selected frames as ad",
-}
-ALREADY_MUTED_TOOLTIP = ("Hush has already muted, so the ad wasn't missed. If it muted late, "
-                        "select the early frames and press A.")
-CANCEL_OVERRIDE_BUTTON_TEXT = "Cancel override"
-CANCEL_BUTTON_TEXT = "Cancel (Esc)"
-RESUME_BUTTON_TEXT = "Resume (Esc)"
-HELD_GRID_TEXT = "Grid held while frames are selected"
-WRONG_MUTE_OVERRIDE_TEXT = ("In OVERRIDE after Wrong mute, normal operation resumes after"
-                            " {seconds}s more of steady content")
-UNMUTE_OVERRIDE_TEXT = ("In OVERRIDE after an unmute, normal operation resumes after"
-                        " {seconds}s more of steady content")
-MUTE_OVERRIDE_TEXT = "In OVERRIDE after a manual mute, normal operation resumes when you unmute"
-MISSED_AD_PLAYING_TEXT = "Missed ad \u00b7 collecting the ad's frames"
-MISSED_AD_OVER_TEXT = ("Missed ad \u00b7 {n_frames} \u00b7 click a frame to move the first or"
-                       " last frame")
 # After a Wrong mute, stay unmuted until this much content in a row. Wrong
 # mutes now come almost only from athlete bios, where the prediction flaps,
 # and a bio usually cuts back to the game, not to an ad. So holding too long
@@ -181,8 +163,11 @@ class SignalBridge(QObject):
     remote_command = pyqtSignal(str, dict)    # phone remote: command name, args
 
 
-def _plural(n: int, noun: str) -> str:
-    return f"{n} {noun}{'' if n == 1 else 's'}"
+def _apply_button_spec(button: QPushButton, spec: ButtonSpec):
+    button.setText(spec.text)
+    button.setToolTip(spec.tooltip)
+    button.setVisible(spec.visible)
+    button.setEnabled(spec.enabled)
 
 
 def _signed(n: Optional[int]) -> str:
@@ -352,7 +337,7 @@ class LiveStrip(QWidget):
         if frames is None:
             self.count_label.setText("")
         elif frames:
-            self.count_label.setText(f"Still capturing \u00b7 {_plural(len(frames), 'new frame')}")
+            self.count_label.setText(f"Still capturing \u00b7 {plural(len(frames), 'new frame')}")
         else:
             self.count_label.setText("Still capturing \u00b7 no new frames yet")
         if shown == self._shown:
@@ -762,21 +747,17 @@ class HushApp(QMainWindow):
         lc_layout.setContentsMargins(12, 6, 12, 6)
         # Left: the corrections, changing with each step of a missed ad.
         # Wrong mute is second so that hiding it moves nothing you'd click next.
+        # Texts, tooltips and visibility come from bar_spec on every update.
         self._missed_ad_btn = self._control_button(
-            MISSED_AD_BUTTON_TEXT, "#c0392b", FLOW_BUTTON_TOOLTIPS[MISSED_AD_BUTTON_TEXT],
-            self._on_flow_button)
+            MISSED_AD_BUTTON_TEXT, "#c0392b", self._on_flow_button)
         lc_layout.addWidget(self._missed_ad_btn)
         self._wrong_mute_btn = self._control_button(
-            "Wrong mute (W)", "#27ae60", "Unmute, and mark the frames behind the last mute as content",
-            lambda: self._run_correction(self._fix_wrong_mute))
+            WRONG_MUTE_BUTTON_TEXT, "#27ae60", lambda: self._run_correction(self._fix_wrong_mute))
         lc_layout.addWidget(self._wrong_mute_btn)
         self._cancel_override_btn = self._control_button(
-            CANCEL_OVERRIDE_BUTTON_TEXT, "#2980b9",
-            "Stop waiting for steady content: mute on ad predictions again now",
-            lambda: self._run_correction(self._cancel_override))
+            CANCEL_OVERRIDE_BUTTON_TEXT, "#2980b9", lambda: self._run_correction(self._cancel_override))
         lc_layout.addWidget(self._cancel_override_btn)
-        self._escape_btn = self._control_button(
-            CANCEL_BUTTON_TEXT, "#34495e", "Same as the Esc key", self._on_escape)
+        self._escape_btn = self._control_button("", "#34495e", self._on_escape)
         lc_layout.addWidget(self._escape_btn)
         lc_layout.addSpacing(12)
         self._paused_label = QLabel()
@@ -786,8 +767,7 @@ class HushApp(QMainWindow):
         lc_layout.addStretch(1)
         # Right: Retrain acts on all the corrections, not one mistake.
         self._retrain_btn = self._control_button(
-            "Retrain", "#2980b9", "Train a new model with your corrections and switch to it",
-            lambda: self._run_correction(self._retrain))
+            RETRAIN_BUTTON_TEXT, "#2980b9", lambda: self._run_correction(self._retrain))
         lc_layout.addWidget(self._retrain_btn)
         self._live_controls.setVisible(False)
         main_layout.addWidget(self._live_controls)
@@ -829,9 +809,8 @@ class HushApp(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo)
 
     @staticmethod
-    def _control_button(text: str, color: str, tooltip: str, on_click) -> QPushButton:
+    def _control_button(text: str, color: str, on_click) -> QPushButton:
         button = QPushButton(text)
-        button.setToolTip(tooltip)
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keys stay with the grid
         button.setStyleSheet(
             f"QPushButton {{ background: {color}; color: white; border: none; "
@@ -1121,7 +1100,7 @@ class HushApp(QMainWindow):
 
         self.args.interval = float(settings.get(KEY_LIVE_INTERVAL, self.args.interval))
         if (self._mode == MODE_LIVE and self._pipeline
-                and not self._pipeline.fsm._paused):
+                and not self._pipeline.fsm.paused):
             self._server.set_mode("active", interval_sec=self.args.interval)
 
         self.args.bulk_interval = int(settings.get(KEY_BULK_INTERVAL, self.args.bulk_interval))
@@ -1159,7 +1138,7 @@ class HushApp(QMainWindow):
     def _toggle_pause_live(self):
         if not self._pipeline:
             return
-        if self._pipeline.fsm._paused:
+        if self._pipeline.fsm.paused:
             self._pipeline.fsm.resume()
             self._server.set_mode("active", interval_sec=self.args.interval)
         else:
@@ -1202,7 +1181,7 @@ class HushApp(QMainWindow):
         if not self._pipeline:
             logger.warning("Frame received but no model loaded — dropping")
             return
-        if self._pipeline.fsm._paused:
+        if self._pipeline.fsm.paused:
             return
 
         hold = self._pipeline.fsm.hold
@@ -1442,70 +1421,52 @@ class HushApp(QMainWindow):
         return len(self._history) - start + MISSED_AD_CONTEXT_FRAMES
 
     def _update_live_controls(self):
-        """Show the Monitor controls bar and keep its buttons in step with the app."""
+        """Show the Monitor controls bar and keep it in step with the app (see monitor_bar)."""
         live = self._mode == MODE_LIVE
         self._live_controls.setVisible(live)
         self._live_strip.setVisible(live)
         if not live:
             return
-        monitoring = self._pipeline is not None
-        rng = self._missed_ad
+        spec = bar_spec(self._monitor_state())
+        for button, button_spec in (
+                (self._missed_ad_btn, spec.flow),
+                (self._wrong_mute_btn, spec.wrong_mute),
+                (self._cancel_override_btn, spec.cancel_override),
+                (self._escape_btn, spec.escape),
+                (self._retrain_btn, spec.retrain)):
+            _apply_button_spec(button, button_spec)
+        self._paused_label.setVisible(spec.notice is not None)
+        self._paused_label.setText(spec.notice or "")
         frozen = self._live_display.frozen
-        flow_text = self._flow_button_text()
-        self._missed_ad_btn.setText(flow_text)
-        if rng is None and not self._can_start_missed_ad():
-            self._missed_ad_btn.setEnabled(False)
-            self._missed_ad_btn.setToolTip(
-                ALREADY_MUTED_TOOLTIP if monitoring and self._pipeline.fsm.muted
-                else FLOW_BUTTON_TOOLTIPS[flow_text])
-        else:
-            self._missed_ad_btn.setEnabled(monitoring)
-            self._missed_ad_btn.setToolTip(FLOW_BUTTON_TOOLTIPS[flow_text])
-        self._wrong_mute_btn.setVisible(rng is None)
-        self._wrong_mute_btn.setEnabled(
-            monitoring and self._fixable_mute_episode() is not None)
-        fsm = self._pipeline.fsm if monitoring else None
-        overriding = fsm is not None and fsm.override
-        # A missed ad's own mute is an override too; its notice and Cancel cover it.
-        self._cancel_override_btn.setVisible(
-            overriding and not fsm.override_is_muted and rng is None)
-        self._escape_btn.setVisible(rng is not None or frozen)
-        self._escape_btn.setText(CANCEL_BUTTON_TEXT if rng is not None else RESUME_BUTTON_TEXT)
-        self._retrain_btn.setEnabled(
-            monitoring and rng is None and self._training.state != TRAINING_RUNNING)
-
-        self._paused_label.setVisible(frozen or rng is not None or overriding)
-        if rng is not None:
-            self._paused_label.setText(self._missed_ad_notice())
-        elif overriding:
-            self._paused_label.setText(self._override_notice())
-        elif frozen:
-            self._paused_label.setText(HELD_GRID_TEXT)
         self._live_strip.show_frames(
             self._live_display.new_frames(self._history) if frozen else None)
 
-    def _override_notice(self) -> str:
-        """Why Hush is in OVERRIDE, and how long it lasts (an ad prediction restarts the count)."""
-        fsm = self._pipeline.fsm
-        if fsm.override_is_muted:
-            return MUTE_OVERRIDE_TEXT
-        text = WRONG_MUTE_OVERRIDE_TEXT if fsm.hold is not None else UNMUTE_OVERRIDE_TEXT
-        return text.format(seconds=round(fsm.override_frames_remaining() * self.args.interval))
-
-    def _missed_ad_notice(self) -> str:
-        if self._missed_ad_playing():
-            return MISSED_AD_PLAYING_TEXT
-        n_frames = _plural(len(self._missed_ad.frames(self._history)), "frame")
-        return MISSED_AD_OVER_TEXT.format(n_frames=n_frames)
-
-    def _flow_button_text(self) -> str:
-        if self._missed_ad is None:
-            return MISSED_AD_BUTTON_TEXT
-        return AD_OVER_BUTTON_TEXT if self._missed_ad_playing() else MARK_AS_AD_BUTTON_TEXT
+    def _monitor_state(self) -> MonitorState:
+        """Everything the bar and the header depend on, at this moment."""
+        fsm = self._pipeline.fsm if self._pipeline else None
+        rng = self._missed_ad
+        if rng is None:
+            flow = Flow.NONE
+        else:
+            flow = Flow.AD_PLAYING if rng.is_open else Flow.AD_OVER
+        return MonitorState(
+            mute_mode=fsm.mode if fsm else MuteMode.UNMUTED,
+            flow=flow,
+            grid_held=self._live_display.frozen,
+            paused=fsm is not None and fsm.paused,
+            connected=self._server.extension.connected,
+            monitoring=fsm is not None,
+            has_frames=bool(self._history),
+            wrong_mute_available=fsm is not None and self._fixable_mute_episode() is not None,
+            training=self._training.state == TRAINING_RUNNING,
+            override_seconds_left=(
+                round(fsm.override_frames_remaining() * self.args.interval) if fsm else 0),
+            missed_ad_frames=len(rng.frames(self._history)) if rng else 0,
+        )
 
     def _on_flow_button(self):
         """The bar's first button: Missed ad, then Ad over, then Mark as ad."""
-        if self._flow_button_text() == MARK_AS_AD_BUTTON_TEXT:
+        if self._monitor_state().flow == Flow.AD_OVER:
             self._run_correction(self._mark_missed_ad)
         else:
             self._on_missed_ad_key()
@@ -2181,13 +2142,7 @@ class HushApp(QMainWindow):
     # ── Missed ad ─────────────────────────────────────────────────────────────
 
     def _can_start_missed_ad(self) -> bool:
-        """A missed ad needs frames to bracket, and an ad Hush hasn't already muted.
-
-        While Hush has muted, the ad wasn't missed; an ad it caught late is
-        fixed by selecting the early frames and pressing A instead.
-        """
-        return (self._missed_ad is None and self._pipeline is not None
-                and bool(self._history) and not self._pipeline.fsm.muted)
+        return can_start_missed_ad(self._monitor_state())
 
     def _start_missed_ad(self):
         if not self._can_start_missed_ad():
@@ -2312,17 +2267,7 @@ class HushApp(QMainWindow):
 
     def _live_status_key(self) -> str:
         """The live monitor's state, shared by the desktop header and the phone."""
-        if not self._pipeline:
-            return "NO MODEL"
-        if not self._server.extension.connected:
-            return "DISCONNECTED"
-        if self._pipeline.fsm._paused:
-            return "PAUSED"
-        if self._pipeline.fsm.override:
-            return "OVERRIDE"
-        if self._pipeline.fsm.muted:
-            return "MUTED"
-        return "LIVE"
+        return header_status(self._monitor_state())
 
     def _update_status_live(self):
         state_key = self._live_status_key()
@@ -2338,7 +2283,7 @@ class HushApp(QMainWindow):
                 "QPushButton { background: #2c3e50; color: #95a5a6; "
                 "border: none; border-radius: 6px; padding: 6px 14px; }"
             )
-        elif self._pipeline.fsm._paused:
+        elif self._pipeline.fsm.paused:
             self._action_btn.setEnabled(True)
             self._action_btn.setText("\u25b6  Resume")
             self._action_btn.setStyleSheet(
@@ -2383,7 +2328,7 @@ class HushApp(QMainWindow):
             parts.append(self._training.text)
         if self._last_correction is not None:
             n = len(self._last_correction.frames)
-            parts.append(f"Marked {_plural(n, 'frame')} as "
+            parts.append(f"Marked {plural(n, 'frame')} as "
                          f"{self._last_correction.label} \u00b7 Ctrl+Z to undo")
         return "".join(f"  \u00b7  {p}" for p in parts)
 
