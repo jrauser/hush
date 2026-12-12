@@ -199,27 +199,24 @@ class MissedAdRange:
         else:
             raise ValueError(f"unknown edge: {edge!r}")
 
-    def move_nearer_edge(self, history: Sequence[FrameResult], frame_id: str):
-        """Move whichever edge is nearer to `frame_id` onto it.
+    def set_frames(self, history: Sequence[FrameResult], oldest_id: str, newest_id: str):
+        """Make the range run from `oldest_id` to `newest_id` (the desktop selection).
 
-        A missed ad is one unbroken run, so a click inside it trims it and a
-        click outside stretches it. While the range is open its end follows
-        the newest frame, so the start always moves. A tie moves the start.
+        While the range is open its end follows the newest frame, so only the
+        start is set. The ids may come in either order.
 
         Raises:
-            ValueError: if the frame is no longer in history.
+            ValueError: if either frame is no longer in history.
         """
         ids = [r.frame_id for r in history]
-        if frame_id not in ids:
-            raise ValueError(f"frame {frame_id!r} is not in the history")
-        target = ids.index(frame_id)
-        start, end = self.bounds(history)
-        if self.is_open or abs(target - start) <= abs(target - end):
-            self.start_id = frame_id
-            if target > end:  # past a one-frame range: it moves bodily
-                self.end_id = frame_id
-        else:
-            self.end_id = frame_id
+        for frame_id in (oldest_id, newest_id):
+            if frame_id not in ids:
+                raise ValueError(f"frame {frame_id!r} is not in the history")
+        if ids.index(oldest_id) > ids.index(newest_id):
+            oldest_id, newest_id = newest_id, oldest_id
+        self.start_id = oldest_id
+        if not self.is_open:
+            self.end_id = newest_id
 
     def start_moved_by(self, history: Sequence[FrameResult]) -> Optional[int]:
         """Frames between the guessed start and the final one (negative = earlier)."""

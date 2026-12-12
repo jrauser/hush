@@ -12,7 +12,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt  # noqa: E402
+from PyQt6.QtCore import QPoint, Qt  # noqa: E402
 from PyQt6.QtGui import QKeyEvent  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QLabel  # noqa: E402
 
@@ -91,8 +91,9 @@ class TestFrozenDisplay:
         _press(app, Qt.Key.Key_Escape)
 
         assert app._sel.count() == 0
-        assert app._visible_items()[0] is _newest(app)
         assert not app._paused_label.isVisibleTo(app)
+        _finish_catch_up(app)
+        assert app._visible_items()[0] is _newest(app)
 
     def test_monitoring_continues_while_frozen(self, make_app):
         app = make_app()
@@ -156,8 +157,8 @@ class TestTrainingDataSelection:
         _add_saved_frames(app, tmp_path, 3)
         app._filter_combo.setCurrentText("Unlabeled")
         app._reload_bulk_data()
-        app._on_thumb_clicked(0, False)
-        app._on_thumb_clicked(1, False)
+        app._on_thumb_clicked(0)
+        app._on_thumb_clicked(1, toggle=True)
         assert app._sel.count() == 2
 
         app._relabel_selected("ad")
@@ -274,7 +275,10 @@ from hush.monitor_bar import (  # noqa: E402
     ALREADY_MUTED_TOOLTIP, HELD_GRID_TEXT, MISSED_AD_OVER_TEXT, MISSED_AD_PLAYING_TEXT,
     MUTE_OVERRIDE_TEXT, UNMUTE_OVERRIDE_TEXT, WRONG_MUTE_OVERRIDE_TEXT,
 )
-from hush.v2app import LIVE_DISPLAY_SIZE, MISSED_AD_CONTEXT_FRAMES  # noqa: E402
+from hush.v2app import (  # noqa: E402
+    CATCH_UP_DURATION_MS, CATCH_UP_MAX_STEPS, LEAVING_THUMB_NAME, LIVE_DISPLAY_SIZE,
+    MISSED_AD_CONTEXT_FRAMES,
+)
 
 N_CONTENT = 12
 
@@ -370,17 +374,32 @@ class TestBracketingAfterAdOver:
         assert len(shown) == len(_range_ids(app)) + MISSED_AD_CONTEXT_FRAMES
         assert app._sel.selected == _range_ids(app)
 
-    def test_a_click_near_the_start_trims_it(self, make_app):
+    def test_a_shift_click_fixes_the_start(self, make_app):
         app = _ad_over_app(make_app)
         start, end = app._missed_ad.bounds(app._history)
         shown = app._visible_items()  # newest first
         second = next(i for i, f in enumerate(shown) if f is app._history[start + 1])
 
-        app._on_thumb_clicked(second, False)
+        app._on_thumb_clicked(second, shift=True)  # the anchor is the newest frame
 
         assert app._missed_ad.bounds(app._history) == (start + 1, end)
         assert app._sel.selected == _range_ids(app)
         assert app._live_display.frozen
+
+    def test_click_then_shift_click_sets_both_ends(self, make_app):
+        app = _ad_over_app(make_app)
+        start, end = app._missed_ad.bounds(app._history)
+        index_of = {f.frame_id: i for i, f in enumerate(app._visible_items())}
+        app._on_thumb_clicked(index_of[app._history[end - 1].frame_id])
+        app._on_thumb_clicked(index_of[app._history[start + 1].frame_id], shift=True)
+        assert app._missed_ad.bounds(app._history) == (start + 1, end - 1)
+
+    def test_cmd_click_acts_like_a_plain_click(self, make_app):
+        app = _ad_over_app(make_app)
+        start, _ = app._missed_ad.bounds(app._history)
+        index_of = {f.frame_id: i for i, f in enumerate(app._visible_items())}
+        app._on_thumb_clicked(index_of[app._history[start + 1].frame_id], toggle=True)
+        assert app._missed_ad.bounds(app._history) == (start + 1, start + 1)
 
     def test_a_marks_the_range_releases_the_grid_and_logs(self, make_app, caplog):
         app = _ad_over_app(make_app)
@@ -470,7 +489,7 @@ class TestLiveStrip:
         strip = app._live_strip
         assert len(strip.thumbs) == 3
         assert "3 new frames" in strip.count_label.text()
-        assert strip._shown == tuple(id(f) for f in reversed(list(app._history)[-3:]))
+        assert strip._shown == tuple(f.frame_id for f in reversed(list(app._history)[-3:]))
 
     def test_drops_the_oldest_when_full_but_counts_them_all(self, make_app):
         app = self._held_app(make_app)
@@ -483,6 +502,8 @@ class TestLiveStrip:
         app = self._held_app(make_app)
         _feed(app, 2)
         _press(app, Qt.Key.Key_Escape)
+        assert "2 new frames" in app._live_strip.count_label.text()  # still draining
+        _finish_catch_up(app)
         assert app._live_strip.thumbs == []
         assert app._live_strip.count_label.text() == ""
 
@@ -494,7 +515,8 @@ class TestLiveStrip:
         app._on_thumb_clicked(0, False)
         _feed(app, 30)  # no event loop between frames, so nothing deleteLater'd is gone yet
         strip_labels = [w for w in app._live_strip.findChildren(QLabel)
-                        if w is not app._live_strip.count_label]
+                        if w is not app._live_strip.count_label
+                        and w.objectName() != LEAVING_THUMB_NAME]
         assert len(strip_labels) == len(app._live_strip.thumbs)  # old ones don't pile up
         QApplication.processEvents()
         assert app.width() == 1200
@@ -685,3 +707,248 @@ class TestEveryOverrideIsShown:
         _feed_probs(app, AD_PROBS, 2)
         _press(app, Qt.Key.Key_W, "w")
         assert app._missed_ad_btn.isEnabled()
+
+
+def _finish_catch_up(app):
+    """Run the catch-up timer's steps without waiting for it."""
+    for _ in range(100):
+        if not app._live_display.catching_up:
+            break
+        app._catch_up_step()
+    assert not app._catch_up_timer.isActive()
+
+
+class TestCatchUpAfterRelease:
+    def _released(self, make_app, new=6):
+        app = make_app()
+        _feed(app, 5)
+        held_newest = _newest(app)
+        app._on_thumb_clicked(0, False)
+        _feed(app, new)
+        _press(app, Qt.Key.Key_Escape)
+        return app, held_newest
+
+    def test_starts_from_the_held_grid_not_the_newest(self, make_app):
+        app, held_newest = self._released(make_app)
+        assert app._visible_items()[0] is held_newest
+        assert app._catch_up_timer.isActive()
+        assert app._catch_up_timer.interval() == CATCH_UP_DURATION_MS // 6
+
+    def test_each_step_moves_frames_from_the_strip_to_the_grid(self, make_app):
+        app, _ = self._released(make_app)
+        app._catch_up_step()
+        assert "5 new frames" in app._live_strip.count_label.text()
+        assert len(app._live_display.new_frames(app._history)) == 5
+        _finish_catch_up(app)
+        assert app._visible_items()[0] is _newest(app)
+
+    def test_many_frames_take_at_most_the_max_steps(self, make_app):
+        app, _ = self._released(make_app, new=50)
+        steps = 0
+        while app._live_display.catching_up:
+            app._catch_up_step()
+            steps += 1
+        assert steps <= CATCH_UP_MAX_STEPS
+
+    def test_a_click_during_catch_up_holds_what_is_on_screen(self, make_app):
+        app, _ = self._released(make_app)
+        app._catch_up_step()
+        on_screen = app._visible_items()
+        clicked = on_screen[3]
+        app._on_thumb_clicked(3, False)
+        assert app._visible_items() == on_screen
+        assert app._sel.is_selected(clicked.frame_id)
+
+    def test_nothing_new_means_no_catch_up(self, make_app):
+        app = make_app()
+        _feed(app, 5)
+        app._on_thumb_clicked(0, False)
+        _press(app, Qt.Key.Key_Escape)
+        assert not app._live_display.catching_up
+        assert not app._catch_up_timer.isActive()
+
+
+# ── Fades (08 Phase 7) ─────────────────────────────────────────────────────────
+
+def _thumb_for(app, frame):
+    return next(w for w in app._grid_children
+                if isinstance(w, FrameThumb) and w.result is frame)
+
+
+class TestFades:
+    def test_a_new_frame_fades_into_the_grid(self, make_app):
+        app = make_app()
+        _feed(app, 3)
+        _feed(app, 1)
+        assert _thumb_for(app, _newest(app)).graphicsEffect() is not None
+        assert _thumb_for(app, app._history[0]).graphicsEffect() is None
+
+    def test_the_first_draw_fades_nothing(self, make_app):
+        app = make_app()
+        _feed(app, 1)
+        assert _thumb_for(app, _newest(app)).graphicsEffect() is None
+
+    def test_a_fade_resumes_across_a_redraw(self, make_app):
+        app = make_app()
+        _feed(app, 2)
+        _feed(app, 1)
+        app._render_grid()  # rebuilds every tile mid-fade
+        effect = _thumb_for(app, _newest(app)).graphicsEffect()
+        assert effect is not None and effect.opacity() > 0
+
+    def test_a_fade_is_over_after_its_time(self, make_app):
+        app = make_app()
+        _feed(app, 2)
+        _feed(app, 1)
+        app._fade_started = {k: t - 1.0 for k, t in app._fade_started.items()}
+        app._render_grid()
+        assert _thumb_for(app, _newest(app)).graphicsEffect() is None
+
+
+class TestStripTiles:
+    def _held(self, make_app):
+        app = make_app()
+        app._live_strip.resize(1200, app._live_strip.height())
+        _feed(app, 5)
+        app._on_thumb_clicked(0, False)
+        _feed(app, 3)
+        return app
+
+    def test_tiles_that_stay_are_reused(self, make_app):
+        app = self._held(make_app)
+        before = dict(app._live_strip._thumb_by_frame)
+        _feed(app, 1)
+        for frame_id, thumb in before.items():
+            assert app._live_strip._thumb_by_frame[frame_id] is thumb
+
+    def test_a_leaving_tile_fades_out_of_the_layout(self, make_app):
+        app = self._held(make_app)
+        oldest = app._live_display.strip_frames(app._history)[-1]
+        thumb = app._live_strip._thumb_by_frame[oldest.frame_id]
+        _press(app, Qt.Key.Key_Escape)
+        app._catch_up_step()
+        assert thumb.objectName() == LEAVING_THUMB_NAME
+        assert thumb.graphicsEffect() is not None
+        assert thumb not in app._live_strip.thumbs
+
+    def test_a_frame_arriving_mid_drain_skips_the_strip(self, make_app):
+        app = self._held(make_app)
+        _press(app, Qt.Key.Key_Escape)
+        app._catch_up_step()
+        draining = list(app._live_strip._shown)
+        grid_before = app._visible_items()
+        _feed(app, 1)
+        assert list(app._live_strip._shown) == draining  # nothing shifted
+        assert app._visible_items() == grid_before       # nor in the grid
+        _finish_catch_up(app)
+        assert app._visible_items()[0] is _newest(app)   # it landed in its turn
+
+
+# ── Click and drag (08 Phase 8) ────────────────────────────────────────────────
+
+def _centre(widget):
+    return widget.mapToGlobal(widget.rect().center())
+
+
+class TestDragSelect:
+    def _app(self, make_app, n=12):
+        app = make_app()
+        app.resize(1200, 800)
+        app.show()
+        _feed(app, n)
+        QApplication.processEvents()
+        return app
+
+    def _thumbs(self, app):
+        return sorted((w for w in app._grid_children if isinstance(w, FrameThumb)),
+                      key=lambda w: w.idx)
+
+    def test_dragging_selects_the_run_in_time_order(self, make_app):
+        app = self._app(make_app)
+        thumbs = self._thumbs(app)
+        app._on_thumb_clicked(2)
+        app._on_thumb_dragged(_centre(thumbs[6]))
+        keys = app._visible_keys()
+        assert app._sel.selected == set(keys[2:7])
+
+    def test_the_pressed_tile_survives_the_drag(self, make_app):
+        app = self._app(make_app)
+        thumbs = self._thumbs(app)
+        pressed = thumbs[2]
+        app._on_thumb_clicked(2)
+        app._on_thumb_dragged(_centre(thumbs[5]))
+        assert pressed in app._grid_children  # updated in place, not rebuilt
+        assert pressed.selected and thumbs[5].selected and not thumbs[7].selected
+
+    def test_dragging_off_the_tiles_changes_nothing(self, make_app):
+        app = self._app(make_app)
+        app._on_thumb_clicked(2)
+        before = set(app._sel.selected)
+        app._on_thumb_dragged(app._grid_surface.mapToGlobal(QPoint(1, 1)))
+        assert app._sel.selected == before
+
+    def test_dragging_near_the_bottom_scrolls(self, make_app):
+        app = self._app(make_app, n=LIVE_DISPLAY_SIZE)
+        app.resize(700, 400)
+        QApplication.processEvents()
+        bar = app._scroll_area.verticalScrollBar()
+        assert bar.maximum() > 0
+        app._on_thumb_clicked(0)
+        viewport = app._scroll_area.viewport()
+        app._on_thumb_dragged(viewport.mapToGlobal(QPoint(10, viewport.height() - 5)))
+        assert bar.value() > 0
+
+    def test_dragging_a_missed_ad_sets_its_frames(self, make_app):
+        app = _ad_over_app(make_app)
+        start, end = app._missed_ad.bounds(app._history)
+        index_of = {f.frame_id: i for i, f in enumerate(app._visible_items())}
+        thumbs = {w.result.frame_id: w for w in app._grid_children if isinstance(w, FrameThumb)}
+        app._on_thumb_clicked(index_of[app._history[end].frame_id])
+        app._on_thumb_dragged(_centre(thumbs[app._history[start + 2].frame_id]))
+        assert app._missed_ad.bounds(app._history) == (start + 2, end)
+        assert app._sel.selected == _range_ids(app)
+
+
+class TestDragSurvivesNewFrames:
+    """A rebuild mid-drag deleted the pressed tile, which receives the drag's moves."""
+
+    def _pressed(self, make_app, monkeypatch):
+        app = make_app()
+        app.resize(1200, 800)
+        app.show()
+        _feed(app, 12)
+        QApplication.processEvents()
+        # Events sent in a test don't update Qt's record of the mouse buttons.
+        monkeypatch.setattr(app, "_left_button_down", lambda: True)
+        thumbs = sorted((w for w in app._grid_children if isinstance(w, FrameThumb)),
+                        key=lambda w: w.idx)
+        app._on_thumb_pressed(2, False, False)
+        return app, thumbs
+
+    def test_a_frame_arriving_mid_drag_keeps_the_pressed_tile(self, make_app, monkeypatch):
+        app, thumbs = self._pressed(make_app, monkeypatch)
+        _feed(app, 1)
+        assert thumbs[2] in app._grid_children
+        app._on_thumb_dragged(_centre(thumbs[6]))
+        assert app._sel.selected == set(app._visible_keys()[2:7])
+
+    def test_monitoring_and_the_strip_carry_on(self, make_app, monkeypatch):
+        app, _ = self._pressed(make_app, monkeypatch)
+        _feed(app, 2)
+        assert app._live_frame_count == 14
+        assert "2 new frames" in app._live_strip.count_label.text()
+
+    def test_release_catches_the_grid_up(self, make_app, monkeypatch):
+        app, thumbs = self._pressed(make_app, monkeypatch)
+        _feed(app, 1)
+        app._on_thumb_released()
+        assert thumbs[2] not in app._grid_children  # rebuilt once, now
+        assert not app._render_pending
+
+    def test_a_missed_release_does_not_stall_the_grid(self, make_app, monkeypatch):
+        app, thumbs = self._pressed(make_app, monkeypatch)
+        monkeypatch.setattr(app, "_left_button_down", lambda: False)  # e.g. switched apps
+        _feed(app, 1)
+        assert thumbs[2] not in app._grid_children
+        assert not app._pointer_down
+

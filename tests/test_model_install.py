@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from hush.selection import SelectionManager
+from hush.live_display import LiveDisplay
 from hush.v2app import HushApp
 
 MODEL_PATH = "models/new.joblib"
@@ -32,6 +33,8 @@ def _fake_app(pipeline=None, history=()):
         _missed_ad_muted=False,
         _sandbox_controls=None,
         _sel=SelectionManager(),
+        _catch_up_timer=MagicMock(),
+        _live_display=LiveDisplay(4),
         args=SimpleNamespace(screenshot_dir="shots", mute_delay=2, unmute_delay=3),
     )
     app._teardown_live = lambda: HushApp._teardown_live(app)

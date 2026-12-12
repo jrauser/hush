@@ -1,6 +1,6 @@
 # Desktop Corrections — Plan
 
-**Status:** IN PROGRESS. Phases 1–3 built and verified in the sandbox (Phase 1 also on a live stream); Phase 4 (instructions, a live strip, a bar that changes with each step) built; Phase 5 (a longer hold after Wrong mute) and Phase 6 (named states, bar derived from them) built. Then a live-stream check before merging to `main`.
+**Status:** COMPLETE. Merged into `main` on 2026-12-12.
 
 ---
 
@@ -276,6 +276,34 @@ Phase 5's "stuck override" bug wasn't stale UI: the bar was rebuilt from current
   - without a model, no button is enabled;
   - Missed ad can start only when not muted.
 - `MuteFSM` tests check `mode` alongside the existing assertions; the existing app and phone tests carry over unchanged as the safety net.
+
+## Phase 7 — Catching up after a release
+
+Releasing a held grid used to jump straight to the newest frames, which was jarring and didn't show what had happened. Now the frames waiting in the strip move into the grid over about a second, without holding anything up.
+
+- `LiveDisplay.thaw(history)` starts a catch-up from the newest frame that was held; `advance(history, n)` moves n more frames in; `layout_frame_count` gives the grid the count as of the newest frame shown, so the top row fills right to left as usual. `new_frames` covers the frames not yet shown, so the strip drains as the grid fills.
+- The app paces it with a timer: at most `CATCH_UP_MAX_STEPS` (12) steps over `CATCH_UP_DURATION_MS` (1 s), several frames per step when many are waiting. Monitoring and muting carry on; a frame arriving meanwhile joins the queue. No slide animation during a catch-up (its steps come faster than a slide).
+- A click during a catch-up holds exactly what's on screen. Freezing for a missed ad (`at_least`) skips the rest of the catch-up, since it wants everything up to the newest frame.
+- **Fades.** Every frame that enters the grid fades in over `FADE_S` (0.25 s), in normal operation as well as during a catch-up; a frame leaving the strip fades out where it was. The grid rebuilds its tiles on every redraw, faster than a fade during a catch-up, so the app keeps each fade's start time by frame id and resumes it on the new tile. The strip reuses the tiles of frames that stay and fades the leaving ones out behind the others. Nothing fades on the first draw after starting or switching mode.
+- **During a catch-up the strip only drains.** A frame arriving from the stream would otherwise enter the strip's left end and shift every tile right while the drain takes tiles off the right end. Instead it skips the strip (`LiveDisplay.strip_frames`) and joins the end of the queue; it lands in the grid in its turn, in the slot its place in the frame count gives it, the same as in normal operation. The grid never moved for it anyway: its layout follows the frames shown.
+- **A thumbnail cache.** The grid reloaded every thumbnail from disk on every redraw, and a catch-up redraws about 12 times a second. `_thumbnail(path, w, h)` scales once and keeps the result in `QPixmapCache`, keyed by path, size and modification time; the grid and the strip both use it.
+
+## Phase 8 — Standard selection rules, and dragging
+
+A click meant two things: toggling a frame normally, moving the nearer edge during a missed ad. Now it means one thing everywhere, by the standard Mac rules, and a drag selects a run.
+
+| Action | Selects |
+|---|---|
+| Click | just this frame |
+| Shift-click | the run from the anchor to this frame |
+| Drag | the run from where you pressed to where the pointer is, in time order (like selecting text, not a rectangle: a box across rows of a time-ordered grid isn't a stretch of time) |
+| ⌘-click / ⌘-drag | adds or removes a frame or run |
+
+- **`SelectionManager`**: `click(idx, keys, shift, toggle)`, `drag_to(idx, keys)`, `set_anchor(key)`. The anchor is a key, not an index, so it survives a grid that shifts. `last_clicked_idx` is gone; zoom opens on the anchor.
+- **A missed ad is plain selection.** The selected frames are the range (`MissedAdRange.set_frames` replaces `move_nearer_edge`; while open, only the start is set). When Hush selects the range itself (start, Ad over, a phone nudge), the anchor goes on its newest frame, so one shift-click on the true first frame fixes the start; click the last frame then shift-click or drag to the first sets both. ⌘ acts like a plain click there, since a missed ad is one unbroken run.
+- **Tiles update in place.** A drag needs the pressed tile alive (it receives the mouse moves), but the grid used to rebuild on every selection change. Clicks and drags now restyle tiles (`FrameThumb.set_selected`) instead.
+- **Auto-scroll**: dragging within 40 px of the grid's top or bottom scrolls it.
+- Texts: the bottom legend and the after-Ad-over notice describe the new rules.
 
 ---
 

@@ -7,30 +7,33 @@ KEYS = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
 
 
 class TestClick:
-    def test_click_selects(self):
-        sel = SelectionManager()
-        sel.click(0, KEYS)
-        assert sel.is_selected("a.jpg")
-        assert sel.count() == 1
-
-    def test_click_toggles_off(self):
-        sel = SelectionManager()
-        sel.click(0, KEYS)
-        sel.click(0, KEYS)
-        assert not sel.is_selected("a.jpg")
-        assert sel.count() == 0
-
-    def test_click_multiple_items(self):
+    def test_click_selects_just_that_item(self):
         sel = SelectionManager()
         sel.click(0, KEYS)
         sel.click(2, KEYS)
-        assert sel.selected == {"a.jpg", "c.jpg"}
+        assert sel.selected == {"c.jpg"}
+
+    def test_clicking_a_selected_item_keeps_it(self):
+        sel = SelectionManager()
+        sel.click(0, KEYS)
+        sel.click(0, KEYS)
+        assert sel.selected == {"a.jpg"}
 
     def test_click_out_of_range_ignored(self):
         sel = SelectionManager()
         sel.click(-1, KEYS)
         sel.click(99, KEYS)
         assert sel.count() == 0
+
+
+class TestToggleClick:
+    def test_cmd_click_adds_and_removes_one_item(self):
+        sel = SelectionManager()
+        sel.click(0, KEYS)
+        sel.click(2, KEYS, toggle=True)
+        assert sel.selected == {"a.jpg", "c.jpg"}
+        sel.click(0, KEYS, toggle=True)
+        assert sel.selected == {"c.jpg"}
 
 
 class TestShiftClick:
@@ -46,17 +49,63 @@ class TestShiftClick:
         sel.click(1, KEYS, shift=True)
         assert sel.selected == {"b.jpg", "c.jpg", "d.jpg"}
 
-    def test_shift_click_without_prior_click_selects_single(self):
+    def test_shift_click_without_an_anchor_selects_single(self):
         sel = SelectionManager()
         sel.click(2, KEYS, shift=True)
         assert sel.selected == {"c.jpg"}
 
-    def test_shift_click_extends_existing_selection(self):
+    def test_shift_click_replaces_the_run_and_keeps_the_anchor(self):
         sel = SelectionManager()
-        sel.click(0, KEYS)  # select a
-        sel.click(2, KEYS)  # select c (a stays selected)
-        sel.click(4, KEYS, shift=True)  # range from c to e
+        sel.click(2, KEYS)
+        sel.click(4, KEYS, shift=True)
+        sel.click(0, KEYS, shift=True)
+        assert sel.selected == {"a.jpg", "b.jpg", "c.jpg"}
+        assert sel.anchor == "c.jpg"
+
+    def test_cmd_shift_click_adds_a_run(self):
+        sel = SelectionManager()
+        sel.click(0, KEYS)
+        sel.click(2, KEYS, toggle=True)
+        sel.click(4, KEYS, shift=True, toggle=True)
         assert sel.selected == {"a.jpg", "c.jpg", "d.jpg", "e.jpg"}
+
+    def test_the_anchor_is_a_key_so_a_shifted_list_still_works(self):
+        sel = SelectionManager()
+        sel.click(1, KEYS)  # b
+        shifted = ["new.jpg"] + KEYS
+        sel.click(4, shifted, shift=True)  # d
+        assert sel.selected == {"b.jpg", "c.jpg", "d.jpg"}
+
+
+class TestDrag:
+    def test_drag_selects_the_run_from_the_press(self):
+        sel = SelectionManager()
+        sel.click(1, KEYS)
+        sel.drag_to(3, KEYS)
+        assert sel.selected == {"b.jpg", "c.jpg", "d.jpg"}
+        sel.drag_to(2, KEYS)  # back toward the press: the run shrinks
+        assert sel.selected == {"b.jpg", "c.jpg"}
+
+    def test_plain_drag_replaces_the_selection(self):
+        sel = SelectionManager()
+        sel.click(4, KEYS)
+        sel.click(0, KEYS)
+        sel.drag_to(1, KEYS)
+        assert sel.selected == {"a.jpg", "b.jpg"}
+
+    def test_cmd_drag_adds_a_run(self):
+        sel = SelectionManager()
+        sel.click(4, KEYS)
+        sel.click(0, KEYS, toggle=True)
+        sel.drag_to(1, KEYS)
+        assert sel.selected == {"a.jpg", "b.jpg", "e.jpg"}
+
+    def test_set_anchor_moves_where_runs_start(self):
+        sel = SelectionManager()
+        sel.replace(["c.jpg", "d.jpg"])
+        sel.set_anchor("d.jpg")
+        sel.click(1, KEYS, shift=True)
+        assert sel.selected == {"b.jpg", "c.jpg", "d.jpg"}
 
 
 class TestSelectAll:
@@ -77,10 +126,10 @@ class TestClear:
     def test_clear(self):
         sel = SelectionManager()
         sel.click(0, KEYS)
-        sel.click(1, KEYS)
+        sel.click(1, KEYS, toggle=True)
         sel.clear()
         assert sel.count() == 0
-        assert sel.last_clicked_idx is None
+        assert sel.anchor is None
 
     def test_clear_then_shift_click_is_single(self):
         sel = SelectionManager()
@@ -94,7 +143,7 @@ class TestDeselect:
     def test_deselect_removes_key(self):
         sel = SelectionManager()
         sel.click(0, KEYS)
-        sel.click(1, KEYS)
+        sel.click(1, KEYS, toggle=True)
         sel.deselect("a.jpg")
         assert not sel.is_selected("a.jpg")
         assert sel.is_selected("b.jpg")
@@ -115,23 +164,17 @@ class TestDeselect:
         assert sel.count() == 0
 
 
-class TestLastClickedIdx:
-    def test_tracks_last_click(self):
+class TestAnchor:
+    def test_a_click_sets_the_anchor(self):
         sel = SelectionManager()
         sel.click(2, KEYS)
-        assert sel.last_clicked_idx == 2
+        assert sel.anchor == "c.jpg"
 
-    def test_shift_click_updates_last_clicked(self):
-        sel = SelectionManager()
-        sel.click(1, KEYS)
-        sel.click(3, KEYS, shift=True)
-        assert sel.last_clicked_idx == 3
-
-    def test_clear_resets_last_clicked(self):
+    def test_clear_forgets_the_anchor(self):
         sel = SelectionManager()
         sel.click(2, KEYS)
         sel.clear()
-        assert sel.last_clicked_idx is None
+        assert sel.anchor is None
 
 
 class TestRetainAndChanges:

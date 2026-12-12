@@ -183,3 +183,42 @@ The caption's "✓ corrected" mark and the badge's check are the same symbol; th
 - All 451 existing tests passed unchanged after each step, which was the safety net for "no visible change". Screenshots of seven bar states matched the previous ones.
 - `test_monitor_bar.py` builds every combination (5 mute modes × 3 missed-ad steps × 7 yes/no facts = 1,920 states) and checks 11 rules; each rule loops over all states and names the first one that breaks it, so it's 11 tests, not 21,000. **Checked against the original bug:** making Cancel override appear only after a Wrong mute fails two rules, naming the "override after unmute" state.
 - 474 tests.
+
+## Phase 7: catching up after a release (2026-12-12)
+
+- Built as planned. `new_since_freeze` and `frame_count_at_freeze` are gone: `len(new_frames(...))` and `layout_frame_count(...)` replace them and also cover the catch-up.
+- `_teardown_live` stops the catch-up timer and finishes any catch-up; the timer step also finishes it if the mode has changed.
+- Checked offscreen in the sandbox with a filmstrip of each step: with 6 waiting frames, one frame per 166 ms step leaves the strip's right end and lands in the grid's top row (#13 … #18), the strip's count goes 6 → 1, and the strip disappears.
+- Tests: `TestCatchingUp` (8) in `test_live_display.py`; `TestCatchUpAfterRelease` (5) in `test_live_grid.py` (starts from the held grid, steps move frames from strip to grid, many frames stay within the max steps, a click mid-catch-up holds what's on screen, no catch-up when nothing is new). Tests that used to expect an instant jump now run the steps. 487 tests.
+
+### Fades, and a strip that only drains (2026-12-12)
+
+- Grid tiles fade in (`_fade_in_if_new`, keyed by frame id with its start time, so a fade survives the rebuild on every redraw); strip tiles that leave fade out (`LiveStrip._fade_out`, marked `LEAVING_THUMB_NAME` until deleted). The strip now reuses tiles for frames that stay, keyed by frame id rather than object identity (an `id()` can be reused after a frame is evicted).
+- From review: during a catch-up, a frame arriving from the stream made the strip jump (in at the left, everything shifts right). `LiveDisplay.strip_frames` shows only what was waiting at the release; later frames go straight into the queue and land in the grid in order. The grid itself didn't move for them.
+- A test caught a slip: once the drain passed the last frame waiting at release, the late frame briefly appeared in the strip. Fixed: if that frame is already in the grid, the strip is empty.
+- Checked with a filmstrip at 80 ms steps: a new frame goes from faint to solid over 0.25 s while the others stay solid.
+- Tests: `TestStripFrames` (2), `TestFades` (4), `TestStripTiles` (3: reuse, fade-out, a frame arriving mid-drain skips the strip and lands in its turn). 496 tests.
+
+## Phase 8: standard selection rules, and dragging (2026-12-12)
+
+- Built as planned. The ⌘ key arrives from Qt on macOS as the Control modifier.
+- **Why tiles update in place:** the press handler used to rebuild the grid, deleting the tile that had the mouse grab, so a drag would have died on its first move. `_after_user_selection` restyles tiles instead; the grid still rebuilds for anything that changes what it shows.
+- **Checked with real mouse events** in the sandbox (a press on one tile, moves delivered to it as Qt's grab does, then release): 9 frames, #13 down to #5, selected in time order across two rows; #14 and #4 not.
+- Changed behavior worth knowing: in Training Data, picking scattered frames now takes ⌘-click (a plain click selects just that frame).
+- Tests: `test_selection.py` rewritten for the new rules (click, ⌘-click, shift-click run and anchor, ⌘-shift, drag, a shifted list, `set_anchor`); `TestSetFrames` replaces the nearer-edge tests; missed-ad tests for shift-click, click-then-shift-click and ⌘ acting plain; `TestDragSelect` (run in time order, the pressed tile survives, off-tile moves ignored, auto-scroll, dragging a missed ad). 503 tests.
+
+### Drags that stopped early (2026-12-12)
+
+- From trying it: dragging often stopped partway, with no clear repro. Cause: a new frame arriving mid-drag (every 2 s; every 0.5 s in the sandbox) rebuilt the grid, even while held, deleting the pressed tile that receives the drag's mouse moves. The catch-up timer could do the same. Reproduced in a test before fixing.
+- Fix: while the mouse is down on a tile (`_on_thumb_pressed` … `_on_thumb_released`), `_render_grid` defers and the release does one catch-up rebuild. Monitoring, muting, the strip and the status carry on. If a release is missed (e.g. switching apps mid-drag), the next rebuild sees the button isn't down (`_left_button_down`) and goes ahead, so the grid can't stall.
+- Checked with real mouse events and a frame arriving between every move: the drag selected all 9 frames, the pressed tile lived until release, then the grid rebuilt once and the strip showed the 8 frames that arrived.
+- Tests: `TestDragSurvivesNewFrames` (4); two of them fail without the fix. 507 tests.
+
+
+### Selection while the ad plays: left as is (2026-12-12)
+
+- While a missed ad is still playing, its end follows the newest frame, so any click or drag is stretched to run from the oldest selected frame through the newest: in effect it sets the start. After Ad over, selection is fully standard. Considered making clicks during the ad do nothing, or allowing only shift-click; kept as is after review, since setting the start early is useful and the reason is easy to see.
+
+## Merged (2026-12-12)
+
+Verified in the sandbox throughout and in some live use, then committed and fast-forwarded into `main`. Still to learn from real games: whether 30 s is the right override after a Wrong mute (see the log lines), and how often the missed-ad start guess needs moving.

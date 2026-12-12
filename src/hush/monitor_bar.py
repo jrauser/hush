@@ -79,8 +79,8 @@ RETRAIN_TOOLTIP = "Train a new model with your corrections and switch to it"
 
 HELD_GRID_TEXT = "Grid held while frames are selected"
 MISSED_AD_PLAYING_TEXT = "Missed ad · collecting the ad's frames"
-MISSED_AD_OVER_TEXT = ("Missed ad · {n_frames} · click a frame to move the first or"
-                       " last frame")
+MISSED_AD_OVER_TEXT = ("Missed ad · {n_frames} · shift-click or drag to choose its"
+                       " frames")
 WRONG_MUTE_OVERRIDE_TEXT = ("In OVERRIDE after Wrong mute, normal operation resumes after"
                             " {seconds}s more of steady content")
 UNMUTE_OVERRIDE_TEXT = ("In OVERRIDE after an unmute, normal operation resumes after"

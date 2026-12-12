@@ -26,8 +26,8 @@ def test_freeze_holds_frames_while_history_grows():
     shown = display.visible(history)
     history += _frames(3, start=6)
     assert display.visible(history) == shown
-    assert display.new_since_freeze(history) == 3
-    assert display.frame_count_at_freeze == 6
+    assert len(display.new_frames(history)) == 3
+    assert display.layout_frame_count(9, history) == 6
 
 
 def test_freeze_can_hold_more_than_the_usual_size():
@@ -54,22 +54,20 @@ def test_second_freeze_keeps_first_snapshot():
     assert display.visible(history) == shown
 
 
-def test_thaw_returns_to_newest():
+def test_thaw_with_nothing_new_is_live_at_once():
     history = _frames(6)
     display = LiveDisplay(SIZE)
     display.freeze(history, frame_count=6)
-    history += _frames(2, start=6)
-    display.thaw()
-    assert not display.frozen
+    display.thaw(history)
+    assert not display.frozen and not display.catching_up
     assert display.visible(history)[0] is history[-1]
-    assert display.new_since_freeze(history) == 0
 
 
 def test_freeze_with_empty_history():
     display = LiveDisplay(SIZE)
     display.freeze([], frame_count=0)
     assert display.visible([]) == []
-    assert display.new_since_freeze(_frames(2)) == 2
+    assert len(display.new_frames(_frames(2))) == 2
 
 
 def test_must_thaw_only_for_frames_on_screen():
@@ -91,3 +89,90 @@ def test_new_frames_newest_first():
 
 def test_no_new_frames_when_not_frozen():
     assert LiveDisplay(SIZE).new_frames(_frames(6)) == []
+
+
+class TestCatchingUp:
+    """After a release, the frames that arrived meanwhile move in a few at a time."""
+
+    def _released(self, new=5):
+        history = _frames(6)
+        display = LiveDisplay(SIZE)
+        display.freeze(history, frame_count=6)
+        history += _frames(new, start=6)
+        display.thaw(history)
+        return display, history
+
+    def test_starts_from_what_was_held(self):
+        display, history = self._released()
+        assert display.catching_up
+        assert display.visible(history)[0] is history[5]  # the newest frame that was held
+        assert len(display.new_frames(history)) == 5
+
+    def test_layout_follows_the_frames_shown(self):
+        display, history = self._released()
+        assert display.layout_frame_count(11, history) == 6
+        display.advance(history, 2)
+        assert display.layout_frame_count(11, history) == 8
+
+    def test_advance_moves_frames_in_until_caught_up(self):
+        display, history = self._released()
+        display.advance(history, 2)
+        assert display.visible(history)[0] is history[7]
+        assert len(display.new_frames(history)) == 3
+        display.advance(history, 10)
+        assert not display.catching_up
+        assert display.visible(history)[0] is history[-1]
+        assert display.new_frames(history) == []
+
+    def test_frames_arriving_during_catch_up_join_the_queue(self):
+        display, history = self._released(new=2)
+        history += _frames(1, start=8)
+        assert len(display.new_frames(history)) == 3
+
+    def test_freezing_mid_catch_up_holds_what_is_on_screen(self):
+        display, history = self._released()
+        display.advance(history, 2)
+        on_screen = display.visible(history)
+        display.freeze(history, frame_count=11)
+        assert display.visible(history) == on_screen
+        assert not display.catching_up
+        assert display.layout_frame_count(11, history) == 8
+
+    def test_freezing_for_a_missed_ad_skips_to_the_newest(self):
+        display, history = self._released()
+        display.freeze(history, frame_count=11, at_least=SIZE + 1)
+        assert display.visible(history)[0] is history[-1]
+
+    def test_a_lost_marker_ends_the_catch_up(self):
+        display, history = self._released()
+        display.advance([], 1)
+        assert not display.catching_up
+
+    def test_finish(self):
+        display, history = self._released()
+        display.finish_catching_up()
+        assert display.visible(history)[0] is history[-1]
+
+
+class TestStripFrames:
+    def test_held_shows_everything_that_arrived(self):
+        history = _frames(6)
+        display = LiveDisplay(SIZE)
+        display.freeze(history, frame_count=6)
+        history += _frames(3, start=6)
+        assert display.strip_frames(history) == history[::-1][:3]
+
+    def test_catching_up_only_drains(self):
+        history = _frames(6)
+        display = LiveDisplay(SIZE)
+        display.freeze(history, frame_count=6)
+        history += _frames(3, start=6)
+        display.thaw(history)
+        history += _frames(1, start=9)  # arrives mid-drain
+        assert display.strip_frames(history) == history[::-1][1:4]
+        assert len(display.new_frames(history)) == 4  # but it's in the queue
+        display.advance(history, 3)
+        assert display.strip_frames(history) == []
+        assert display.catching_up  # the late frame is still to land
+        display.advance(history, 1)
+        assert not display.catching_up

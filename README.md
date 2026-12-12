@@ -72,7 +72,9 @@ In the Training Data tab, set the filter dropdown to **Unlabeled** and page thro
 | `N` | neither — hold current state |
 | `X` | ignore — discard (blurry, transitional, etc.) |
 
-You can select multiple frames and label them at once. Aim for at least a few
+You can select multiple frames and label them at once: click one, then
+shift-click or drag to select a run; ⌘-click adds or removes single frames.
+Aim for at least a few
 hundred labeled frames across `ad` and `content` before training.
 
 ### 5. Train a model
@@ -95,13 +97,15 @@ unmuting automatically.
 - Red border = ad (muted)
 - Orange border = uncertain — the model isn't confident
 - Click any thumbnail and press `A/C/N/X` to correct a mistake; corrected
-  frames are saved for the next retraining run. Shift-click selects a range.
+  frames are saved for the next retraining run. Shift-click or drag to select
+  a run of frames, in time order; ⌘-click adds or removes one.
   Selected frames get a blue ring and a blue check, and keep their
   prediction color.
 - While anything is selected, the grid holds still so frames don't move out
   from under you. Monitoring and muting carry on: a strip of small frames
   above the grid shows the new ones as they arrive, and how many there are.
-  Press `Esc` (or **Resume**) to clear the selection and catch up.
+  Press `Esc` (or **Resume**) to clear the selection: over about a second,
+  the waiting frames fade out of the strip and into the grid.
 - Labeling releases the selection and the grid catches up. `Ctrl+Z` undoes
   the last correction.
 - The bar under the header has the same corrections as the phone remote, and
@@ -122,13 +126,15 @@ unmuting automatically.
   The status bar shows the last correction, training progress, and the
   active model's AUC.
 - **Marking a missed ad:** after `M`, the frames Hush guesses are the ad are
-  highlighted, and each new frame joins them while the ad plays. Clicking a
-  frame moves the start there. Press **Ad over** (`M`) when it ends: Hush
-  unmutes and the grid holds still with the whole ad in view. Click a frame to
-  move the nearer edge of the range to it, then press **Mark as ad** (`A`).
-  `C`/`N`/`X` label the highlighted frames that way instead, and **Cancel**
-  (`Esc`) drops the missed ad and unmutes. The range is shared with the phone, so you can start it on one
-  and finish on the other.
+  highlighted, and each new frame joins them while the ad plays. Press **Ad
+  over** (`M`) when it ends: Hush unmutes and the grid holds still with the
+  whole ad in view. The highlighted frames are a selection like any other:
+  shift-click the ad's true first frame to fix the start, or click its last
+  frame and shift-click or drag to its first. A missed ad is always one
+  unbroken run, so ⌘-click acts like a plain click. Then press **Mark as ad**
+  (`A`). `C`/`N`/`X` label the highlighted frames that way instead, and
+  **Cancel** (`Esc`) drops the missed ad and unmutes. The range is shared with
+  the phone, so you can start it on one and finish on the other.
 
 ### Phone remote
 
@@ -278,6 +284,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-474 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+507 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

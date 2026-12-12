@@ -14,17 +14,19 @@ import math
 import os
 import signal
 import sys
+import time
 from collections import deque
 from typing import Callable, Optional
 
 from PyQt6.QtCore import (
-    Qt, QTimer, QPoint, QEasingCurve, QPropertyAnimation,
+    Qt, QTimer, QPoint, QEasingCurve, QPropertyAnimation, QAbstractAnimation,
     pyqtSignal, QObject,
 )
-from PyQt6.QtGui import QPixmap, QFont, QAction, QKeySequence, QShortcut
+from PyQt6.QtGui import QPixmap, QPixmapCache, QFont, QAction, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -125,6 +127,15 @@ WRONG_MUTE_GRACE_S = 5
 MISSED_AD_CONTEXT_FRAMES = 4  # shown before a missed ad's start when the grid holds still
 TRAIN_STAGE_TEXT = {"extracting": "extracting features", "training": "cross-validating"}
 SLIDE_DURATION_MS = 300
+# When a held grid is released, the frames that arrived meanwhile move in
+# from the strip over about this long, in at most this many steps.
+CATCH_UP_DURATION_MS = 1000
+CATCH_UP_MAX_STEPS = 12
+SELECT_HINT = "Click, shift-click or drag to select, \u2318-click to add or remove"
+AUTOSCROLL_MARGIN = 40  # px from the grid's top or bottom where a drag scrolls it
+AUTOSCROLL_STEP = 20    # px per pointer move
+FADE_S = 0.25  # frames fade into the grid, and out of the strip, over this long
+LEAVING_THUMB_NAME = "leaving"  # a strip tile fading out
 DEFAULT_MONITOR_INTERVAL = 2.0
 DEFAULT_BULK_INTERVAL = 7
 
@@ -181,6 +192,41 @@ def _mute_frame_id(episode: list[FrameResult]) -> str:
 
 # ── Thumbnail widget ──────────────────────────────────────────────────────────
 
+def _thumbnail(path: str, width: int, height: int) -> QPixmap:
+    """The image at `path` scaled to fit, cached: the grid redraws often.
+
+    The key includes the file's modification time, so a changed file is
+    reloaded. A missing file gives a null pixmap.
+    """
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return QPixmap()
+    key = f"thumb:{width}x{height}:{mtime}:{path}"
+    pixmap = QPixmapCache.find(key)
+    if pixmap is None:
+        pixmap = QPixmap(path)
+        if not pixmap.isNull():
+            pixmap = pixmap.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+            QPixmapCache.insert(key, pixmap)
+    return pixmap
+
+
+def _fade(widget: QWidget, start: float, end: float, seconds: float, on_done=None):
+    """Animate the widget's opacity from `start` to `end`."""
+    effect = QGraphicsOpacityEffect(widget)
+    effect.setOpacity(start)
+    widget.setGraphicsEffect(effect)
+    animation = QPropertyAnimation(effect, b"opacity", widget)
+    animation.setDuration(max(1, round(seconds * 1000)))
+    animation.setStartValue(start)
+    animation.setEndValue(end)
+    if on_done is not None:
+        animation.finished.connect(on_done)
+    animation.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+
+
 def _prediction_color(result: FrameResult) -> str:
     """The color that shows what the model (or the user) says a frame is."""
     if result.uncertain and not result.relabeled:
@@ -199,24 +245,45 @@ class FrameThumb(QFrame):
     check badge on the image.
     """
 
-    clicked = pyqtSignal(int, bool)  # emits (index, shift_held)
+    pressed = pyqtSignal(int, bool, bool)  # index, shift held, ⌘ held
+    dragged = pyqtSignal(QPoint)           # the pointer's global position
+    released = pyqtSignal()
 
     def __init__(self, result: FrameResult, idx: int,
                  selected: bool = False, parent=None):
         super().__init__(parent)
         self.result = result
-        self._idx = idx
-        self.selected = selected
+        self.idx = idx
+        self.selected = False
+        self._badge: Optional[QLabel] = None
         self.setFixedSize(TILE_W + 2 * SELECTION_SPACE, TILE_H + 2 * SELECTION_SPACE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        ring, tint = (SELECTION_COLOR, SELECTION_TINT) if selected else ("transparent",) * 2
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(SELECTION_GAP, SELECTION_GAP, SELECTION_GAP, SELECTION_GAP)
+        outer.addWidget(self._build_tile(result))
+        self._style_selection()
+        self.set_selected(selected)
+
+    def set_selected(self, selected: bool):
+        """Show or hide the selection ring and badge, without rebuilding the tile."""
+        if selected == self.selected:
+            return
+        self.selected = selected
+        self._style_selection()
+        if selected:
+            self._badge = self._add_badge(self._img_label, self._pixmap)
+            self._badge.show()
+        elif self._badge is not None:
+            self._badge.setParent(None)
+            self._badge.deleteLater()
+            self._badge = None
+
+    def _style_selection(self):
+        ring, tint = (SELECTION_COLOR, SELECTION_TINT) if self.selected else ("transparent",) * 2
         self.setStyleSheet(
             f"FrameThumb {{ border: {SELECTION_RING}px solid {ring}; "
             f"border-radius: 8px; background: {tint}; }}"
         )
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(SELECTION_GAP, SELECTION_GAP, SELECTION_GAP, SELECTION_GAP)
-        outer.addWidget(self._build_tile(result))
 
     def _build_tile(self, result: FrameResult) -> QFrame:
         display_label = result.display_label
@@ -258,22 +325,16 @@ class FrameThumb(QFrame):
         img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         img_label.setFixedSize(THUMB_SIZE, THUMB_SIZE - 10)
 
-        pixmap = QPixmap(result.path)
+        pixmap = _thumbnail(result.path, THUMB_SIZE, THUMB_SIZE - 10)
         if pixmap.isNull():
             img_label.setText("[missing]")
         else:
-            pixmap = pixmap.scaled(
-                THUMB_SIZE, THUMB_SIZE - 10,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
             img_label.setPixmap(pixmap)
-        if self.selected:
-            self._add_badge(img_label, pixmap)
+        self._img_label, self._pixmap = img_label, pixmap
         return img_label
 
     @staticmethod
-    def _add_badge(img_label: QLabel, pixmap: QPixmap):
+    def _add_badge(img_label: QLabel, pixmap: QPixmap) -> QLabel:
         """A blue check in the image's top-right corner, as in Photos."""
         badge = QLabel("\u2713", img_label)
         badge.setObjectName("selection_badge")
@@ -291,10 +352,22 @@ class FrameThumb(QFrame):
         top = (height - image_h) // 2
         badge.move(right - SELECTION_BADGE_SIZE - SELECTION_BADGE_INSET,
                    top + SELECTION_BADGE_INSET)
+        return badge
 
     def mousePressEvent(self, event):
-        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        self.clicked.emit(self._idx, shift)
+        modifiers = event.modifiers()
+        # On macOS, Qt reports ⌘ as the Control modifier.
+        self.pressed.emit(self.idx, bool(modifiers & Qt.KeyboardModifier.ShiftModifier),
+                          bool(modifiers & Qt.KeyboardModifier.ControlModifier))
+
+    def mouseMoveEvent(self, event):
+        # The pressed tile keeps getting moves while the button is down,
+        # wherever the pointer goes, so it reports them for the drag.
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self.dragged.emit(event.globalPosition().toPoint())
+
+    def mouseReleaseEvent(self, event):
+        self.released.emit()
 
 
 class LiveStrip(QWidget):
@@ -326,14 +399,15 @@ class LiveStrip(QWidget):
         layout.addLayout(self._frames_layout)
         layout.addStretch(1)
         self.thumbs: list[QLabel] = []
-        self._shown: Optional[tuple[int, ...]] = None
+        self._thumb_by_frame: dict[str, QLabel] = {}
+        self._shown: Optional[tuple[str, ...]] = None
 
     def capacity(self) -> int:
         return max(0, (self.width() - 2 * STRIP_MARGIN - STRIP_LABEL_W) // STRIP_CELL_W)
 
     def show_frames(self, frames: Optional[list[FrameResult]]):
         """Show `frames` (newest first), or nothing at all when None (the grid is running)."""
-        shown = None if frames is None else tuple(id(f) for f in frames[:self.capacity()])
+        shown = None if frames is None else tuple(f.frame_id for f in frames[:self.capacity()])
         if frames is None:
             self.count_label.setText("")
         elif frames:
@@ -343,14 +417,24 @@ class LiveStrip(QWidget):
         if shown == self._shown:
             return
         self._shown = shown
-        for thumb in self.thumbs:
-            # Out of the layout now: deleteLater waits for the event loop.
+        # Frames that stay keep their tiles; new ones get tiles; the rest fade out.
+        old, self._thumb_by_frame = self._thumb_by_frame, {}
+        for thumb in old.values():
             self._frames_layout.removeWidget(thumb)
-            thumb.setParent(None)
-            thumb.deleteLater()
-        self.thumbs = [self._thumb(f) for f in (frames or [])[:self.capacity()]]
-        for thumb in self.thumbs:
+        for frame in (frames or [])[:self.capacity()]:
+            thumb = old.pop(frame.frame_id, None) or self._thumb(frame)
+            self._thumb_by_frame[frame.frame_id] = thumb
             self._frames_layout.addWidget(thumb)
+        for thumb in old.values():
+            self._fade_out(thumb)
+        self.thumbs = list(self._thumb_by_frame.values())
+
+    @staticmethod
+    def _fade_out(thumb: QLabel):
+        """Fade a leaving tile out where it was, behind the others, then delete it."""
+        thumb.setObjectName(LEAVING_THUMB_NAME)
+        thumb.lower()
+        _fade(thumb, 1.0, 0.0, FADE_S, on_done=thumb.deleteLater)
 
     @staticmethod
     def _thumb(result: FrameResult) -> QLabel:
@@ -358,11 +442,9 @@ class LiveStrip(QWidget):
         thumb.setFixedSize(STRIP_THUMB_W + 2 * STRIP_BORDER, STRIP_THUMB_H + 2 * STRIP_BORDER)
         thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         thumb.setStyleSheet(f"border: {STRIP_BORDER}px solid {_prediction_color(result)};")
-        pixmap = QPixmap(result.path)
+        pixmap = _thumbnail(result.path, STRIP_THUMB_W, STRIP_THUMB_H)
         if not pixmap.isNull():
-            thumb.setPixmap(pixmap.scaled(
-                STRIP_THUMB_W, STRIP_THUMB_H, Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation))
+            thumb.setPixmap(pixmap)
         return thumb
 
 
@@ -499,6 +581,17 @@ class HushApp(QMainWindow):
         self._history: deque[FrameResult] = deque(maxlen=args.history_size)
         self._live_frame_count: int = 0  # never capped; drives placeholder phase
         self._live_display = LiveDisplay(LIVE_DISPLAY_SIZE)
+        self._catch_up_timer = QTimer(self)
+        self._catch_up_timer.timeout.connect(self._catch_up_step)
+        self._catch_up_frames_per_step = 1
+        # Fading frames into the grid. The grid is rebuilt on every redraw, so
+        # each fade's start time is kept to resume it on the new tile.
+        self._fade_started: dict[str, float] = {}
+        self._grid_shown_ids: Optional[set[str]] = None  # None: next draw fades nothing
+        # While the mouse is down on a tile, rebuilding the grid would delete
+        # the tile that's receiving the drag, so rebuilds wait for the release.
+        self._pointer_down = False
+        self._render_pending = False
         self._pipeline: Optional[FramePipeline] = None
         self._model_name: str = ""
         self._pending_user_unmuted = False
@@ -825,13 +918,13 @@ class HushApp(QMainWindow):
     def _update_legend(self):
         if self._mode == MODE_LIVE:
             self._legend_label.setText(
-                "Click / Shift+click to select  \u00b7  "
+                f"{SELECT_HINT}  \u00b7  "
                 "A = ad   C = content   N = neither   X = ignore  \u00b7  "
                 "Z = zoom   Cmd+A = select all   Esc = deselect"
             )
         else:
             self._legend_label.setText(
-                "Click / Shift+click to select  \u00b7  "
+                f"{SELECT_HINT}  \u00b7  "
                 "A = ad   C = content   N = neither   X = ignore   D = delete  \u00b7  "
                 "Z = zoom   Cmd+A = select all   Esc = deselect  \u00b7  "
                 "\u2190/\u2192 = page   Ctrl+Z = undo"
@@ -959,6 +1052,7 @@ class HushApp(QMainWindow):
         self._mode = MODE_LIVE
         self._sel.clear()
         self._prev_n_placeholders = -1
+        self._grid_shown_ids = None
         self._live_frame_count = len(self._history)  # sync phase with existing history
         self._update_mode_buttons()
         self._bulk_controls.setVisible(False)
@@ -994,6 +1088,9 @@ class HushApp(QMainWindow):
             self._pipeline = None
         self._history.clear()
         self._sel.clear()
+        self._catch_up_timer.stop()
+        self._live_display.finish_catching_up()
+        self._grid_shown_ids = None
         self._pending_user_unmuted = False
         self._pending_user_muted = False
         self._last_correction = None
@@ -1410,8 +1507,27 @@ class HushApp(QMainWindow):
                 self._select_missed_ad()  # now that its older frames are on screen
                 self._scroll_to_missed_ad_start = True
         elif not hold and self._live_display.frozen:
-            self._live_display.thaw()
-            self._prev_n_placeholders = -1  # redraw cleanly, without a slide
+            self._live_display.thaw(self._history)
+            self._start_catch_up()
+
+    def _start_catch_up(self):
+        """Move the frames that arrived while the grid was held into it, a few at a time."""
+        waiting = len(self._live_display.new_frames(self._history))
+        if not self._live_display.catching_up or waiting == 0:
+            return
+        steps = min(waiting, CATCH_UP_MAX_STEPS)
+        self._catch_up_frames_per_step = math.ceil(waiting / steps)
+        self._catch_up_timer.start(CATCH_UP_DURATION_MS // steps)
+
+    def _catch_up_step(self):
+        if self._mode == MODE_LIVE:
+            self._live_display.advance(self._history, self._catch_up_frames_per_step)
+        else:
+            self._live_display.finish_catching_up()
+        if not self._live_display.catching_up:
+            self._catch_up_timer.stop()
+        self._render_grid()
+        self._update_status()  # the strip drains
 
     def _frames_to_hold(self) -> int:
         """Enough of the newest frames to show the whole missed ad and a little before it."""
@@ -1437,9 +1553,9 @@ class HushApp(QMainWindow):
             _apply_button_spec(button, button_spec)
         self._paused_label.setVisible(spec.notice is not None)
         self._paused_label.setText(spec.notice or "")
-        frozen = self._live_display.frozen
+        waiting = self._live_display.frozen or self._live_display.catching_up
         self._live_strip.show_frames(
-            self._live_display.new_frames(self._history) if frozen else None)
+            self._live_display.strip_frames(self._history) if waiting else None)
 
     def _monitor_state(self) -> MonitorState:
         """Everything the bar and the header depend on, at this moment."""
@@ -1520,6 +1636,10 @@ class HushApp(QMainWindow):
     # ── Grid rendering ────────────────────────────────────────────────────────
 
     def _render_grid(self):
+        if self._rebuild_would_break_a_drag():
+            self._render_pending = True  # caught up on release
+            return
+        self._render_pending = False
         # Stop running animations and remove old widgets
         for anim in self._animations:
             anim.stop()
@@ -1564,6 +1684,7 @@ class HushApp(QMainWindow):
             msg.show()
             self._grid_children.append(msg)
             self._grid_surface.setMinimumHeight(GRID_MARGIN * 2 + 200)
+            self._grid_shown_ids = None
             return
 
         grid_width = max(self._scroll_area.viewport().width(), 600)
@@ -1571,11 +1692,9 @@ class HushApp(QMainWindow):
 
         items = self._visible_items()
         n = len(items)
-        frozen = self._live_display.frozen
-        # A frozen display keeps the layout it had when it froze, so no frame
-        # moves while the user is selecting.
-        frame_count = (self._live_display.frame_count_at_freeze if frozen
-                       else self._live_frame_count)
+        # Held, the layout stays as it was when it froze, so no frame moves
+        # under the pointer; catching up, it follows the frames shown so far.
+        frame_count = self._live_display.layout_frame_count(self._live_frame_count, self._history)
         if n == 0:
             n_placeholders = n_cols
         else:
@@ -1587,8 +1706,10 @@ class HushApp(QMainWindow):
         # top row (0 placeholders) and this render created a new row of them.
         # _prev_n_placeholders starts at -1 (sentinel) so the first render
         # never triggers a slide.
+        # Not while held or catching up: a catch-up step comes faster than a slide.
         slide_down = (
-            not frozen
+            not self._live_display.frozen
+            and not self._live_display.catching_up
             and self._prev_n_placeholders == 0
             and n_placeholders > 0
             and n > 1
@@ -1600,6 +1721,7 @@ class HushApp(QMainWindow):
             GRID_MARGIN * 2 + n_rows * CELL_H
         )
 
+        now = time.monotonic()
         for cell in range(total_cells):
             row, col = divmod(cell, n_cols)
             x = GRID_MARGIN + col * CELL_W
@@ -1616,7 +1738,10 @@ class HushApp(QMainWindow):
                     selected=self._sel.is_selected(self._sel_key(result)),
                     parent=self._grid_surface,
                 )
-                widget.clicked.connect(self._on_thumb_clicked)
+                widget.pressed.connect(self._on_thumb_pressed)
+                widget.dragged.connect(self._on_thumb_dragged)
+                widget.released.connect(self._on_thumb_released)
+                self._fade_in_if_new(widget, now)
 
                 if slide_down:
                     start = QPoint(x, y - CELL_H)
@@ -1634,10 +1759,24 @@ class HushApp(QMainWindow):
             widget.show()
             self._grid_children.append(widget)
 
+        self._grid_shown_ids = {r.frame_id for r in items}
+        self._fade_started = {
+            fid: t for fid, t in self._fade_started.items() if now - t < FADE_S}
+
         if self._scroll_to_missed_ad_start:
             self._scroll_to_missed_ad_start = False
             # After layout settles, so the scroll area knows the grid's new height.
             QTimer.singleShot(0, self._show_missed_ad_start)
+
+    def _fade_in_if_new(self, widget: "FrameThumb", now: float):
+        """Fade a frame in when it first appears, continuing across redraws."""
+        frame_id = widget.result.frame_id
+        if (self._grid_shown_ids is not None and frame_id not in self._grid_shown_ids
+                and frame_id not in self._fade_started):
+            self._fade_started[frame_id] = now
+        elapsed = now - self._fade_started.get(frame_id, now - FADE_S)
+        if elapsed < FADE_S:
+            _fade(widget, elapsed / FADE_S, 1.0, FADE_S - elapsed)
 
     def _show_missed_ad_start(self):
         """Scroll the held grid so a long missed ad's start (its oldest frame) is in view."""
@@ -1702,7 +1841,9 @@ class HushApp(QMainWindow):
                     selected=self._sel.is_selected(self._sel_key(result)),
                     parent=self._grid_surface,
                 )
-                widget.clicked.connect(self._on_thumb_clicked)
+                widget.pressed.connect(self._on_thumb_pressed)
+                widget.dragged.connect(self._on_thumb_dragged)
+                widget.released.connect(self._on_thumb_released)
 
                 if slide_down:
                     start = QPoint(x, y - CELL_H)
@@ -1754,7 +1895,9 @@ class HushApp(QMainWindow):
                 selected=self._sel.is_selected(self._sel_key(result)),
                 parent=self._grid_surface,
             )
-            widget.clicked.connect(self._on_thumb_clicked)
+            widget.pressed.connect(self._on_thumb_pressed)
+            widget.dragged.connect(self._on_thumb_dragged)
+            widget.released.connect(self._on_thumb_released)
             widget.move(x, y)
             widget.show()
             self._grid_children.append(widget)
@@ -1770,29 +1913,88 @@ class HushApp(QMainWindow):
 
     # ── Thumbnail click handling ──────────────────────────────────────────────
 
-    def _on_thumb_clicked(self, idx: int, shift: bool):
+    def _on_thumb_pressed(self, idx: int, shift: bool, toggle: bool):
+        """The mouse went down on a tile: until it's released, the grid isn't
+        rebuilt, since the pressed tile must live to receive the drag."""
+        self._pointer_down = True
+        self._on_thumb_clicked(idx, shift, toggle)
+
+    def _on_thumb_released(self):
+        self._pointer_down = False
+        if self._render_pending:
+            self._render_grid()
+
+    def _rebuild_would_break_a_drag(self) -> bool:
+        if self._pointer_down and not self._left_button_down():
+            self._pointer_down = False  # a release we never saw, e.g. after switching apps
+        return self._pointer_down
+
+    @staticmethod
+    def _left_button_down() -> bool:
+        return bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+
+    def _on_thumb_clicked(self, idx: int, shift: bool = False, toggle: bool = False):
+        """A press on a tile: click, shift-click or ⌘-click (see SelectionManager)."""
+        in_missed_ad = self._mode == MODE_LIVE and self._missed_ad is not None
+        # A missed ad is one unbroken block, so ⌘ acts like a plain click there.
+        self._sel.click(idx, self._visible_keys(), shift=shift,
+                        toggle=toggle and not in_missed_ad)
+        self._after_user_selection()
+
+    def _on_thumb_dragged(self, global_pos: QPoint):
+        """Dragging from a pressed tile selects the run to the tile under the pointer."""
+        self._autoscroll(global_pos)
+        thumb = self._thumb_at(global_pos)
+        if thumb is not None:
+            self._sel.drag_to(thumb.idx, self._visible_keys())
+            self._after_user_selection()
+
+    def _after_user_selection(self):
         if self._mode == MODE_LIVE and self._missed_ad is not None:
-            self._move_missed_ad_edge(self._visible_items()[idx])
-        else:
-            self._sel.click(idx, self._visible_keys(), shift=shift)
-        self._render_grid()
+            self._missed_ad_follows_selection()
+        # In place, not a rebuild: a drag needs the pressed tile to stay alive.
+        self._refresh_selection_marks()
+        self._update_status()
 
-    def _move_missed_ad_edge(self, frame: FrameResult):
-        """During a missed ad, a click moves the range's nearer edge to that frame."""
-        try:
-            self._missed_ad.move_nearer_edge(self._history, frame.frame_id)
-        except ValueError:
-            logger.info("Ignoring a click on frame %s: it has left the history",
-                        frame.frame_id)
-            return
-        self._select_missed_ad()
-        self._update_status()  # the phone shows the new edges
+    def _missed_ad_follows_selection(self):
+        """The selection is the missed ad: its oldest and newest frames are the range's ends."""
+        ids = [r.frame_id for r in self._history if r.frame_id in self._sel.selected]
+        if ids:
+            self._missed_ad.set_frames(self._history, ids[0], ids[-1])
+        self._select_missed_ad(anchor_at_newest=False)
 
-    def _select_missed_ad(self):
-        """Select exactly the missed-ad range's frames that the grid shows."""
+    def _refresh_selection_marks(self):
+        for widget in self._grid_children:
+            if isinstance(widget, FrameThumb):
+                widget.set_selected(self._sel.is_selected(self._sel_key(widget.result)))
+
+    def _thumb_at(self, global_pos: QPoint) -> Optional["FrameThumb"]:
+        widget = self._grid_surface.childAt(self._grid_surface.mapFromGlobal(global_pos))
+        while widget is not None and not isinstance(widget, FrameThumb):
+            widget = widget.parentWidget()
+        return widget
+
+    def _autoscroll(self, global_pos: QPoint):
+        """Dragging near the top or bottom of the grid scrolls it."""
+        viewport = self._scroll_area.viewport()
+        y = viewport.mapFromGlobal(global_pos).y()
+        bar = self._scroll_area.verticalScrollBar()
+        if y < AUTOSCROLL_MARGIN:
+            bar.setValue(bar.value() - AUTOSCROLL_STEP)
+        elif y > viewport.height() - AUTOSCROLL_MARGIN:
+            bar.setValue(bar.value() + AUTOSCROLL_STEP)
+
+    def _select_missed_ad(self, anchor_at_newest: bool = True):
+        """Select exactly the missed-ad range's frames that the grid shows.
+
+        When Hush picks the range itself, the anchor goes on its newest frame,
+        so one shift-click on the true first frame fixes the start.
+        """
         shown = set(self._visible_keys())
-        self._sel.replace(
-            f.frame_id for f in self._missed_ad.frames(self._history) if f.frame_id in shown)
+        ids = [f.frame_id for f in self._missed_ad.frames(self._history) if f.frame_id in shown]
+        self._sel.replace(ids)
+        if anchor_at_newest and ids:
+            self._sel.set_anchor(ids[-1])
 
     # ── Relabeling ────────────────────────────────────────────────────────────
 
@@ -1890,13 +2092,10 @@ class HushApp(QMainWindow):
     # ── Zoom ──────────────────────────────────────────────────────────────────
 
     def _open_zoom_for_last_clicked(self):
-        idx = self._sel.last_clicked_idx
-        if idx is None:
+        keys = self._visible_keys()
+        if self._sel.anchor not in keys:
             return
-        items = self._visible_items()
-        if idx < 0 or idx >= len(items):
-            return
-        self._open_zoom(items, idx)
+        self._open_zoom(self._visible_items(), keys.index(self._sel.anchor))
 
     def _open_zoom(self, items: list[FrameResult], start_idx: int):
         zoom = ZoomWindow(items, start_idx, parent=self)

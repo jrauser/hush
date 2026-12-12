@@ -2,17 +2,18 @@
 
 ## Where things stand
 
-Shipped: features 01–07 and 09. The working system is the v2 Chrome extension + PyQt6 desktop app, with:
+Shipped: features 01–09. The working system is the v2 Chrome extension + PyQt6 desktop app, with:
 
 - in-app training and a model browser;
 - score sort for finding labeling errors;
 - a double-clickable `Hush.app` launcher on macOS;
 - an opt-in phone remote. Wrong mute, Missed ad (bracket, nudge, mark), Retrain with a hot-swap, Undo, tap-to-view-and-relabel and Pause all work from a phone on the same Wi-Fi;
 - a sandbox mode (`--sandbox`) for trying the UI on synthetic frames with a forced prediction, writing only to `/tmp/hush_sandbox_*`.
+- the same corrections in the desktop's Monitor mode: a controls bar whose buttons follow each step (Wrong mute, Missed ad → Ad over → Mark as ad, Cancel, Retrain), a missed ad bracketed as an ordinary selection, a longer override after a Wrong mute for athlete bios, a grid that holds still while frames are selected with a strip of incoming frames, and standard Mac selection with drag-to-select.
 
 See `README.md` for how to use it.
 
-Feature 08 (the same corrections in the desktop's Monitor mode, plus a live grid that holds still while frames are selected) is in progress on the `desktop-corrections` branch. Phases 1–3 are built: the live grid holds still while frames are selected, labeling releases the selection, Ctrl+Z undoes corrections in Monitor mode, a Monitor controls bar has Wrong mute (W), Missed ad / Ad over (M) and Retrain with status-bar feedback, and a missed ad is bracketed in the grid (revised after a first sandbox trial: the range grows on a running grid, and clicks move its nearer edge). Phase 4 (clearer instructions, a strip of incoming frames above a held grid, and a controls bar whose buttons change with each step of a missed ad) and Phase 5 (after a Wrong mute, stay in override until 30 s of steady content, for athlete bios; every override shown in the bar; Wrong mute only while it's current) are built and were tried in the sandbox. Phase 6 makes the mute state one named mode and derives the bar and header from a single snapshot, with rules tested over every combination of states; no visible change. Selected frames now get a blue ring and check instead of turning yellow. Phase 1 was verified on a live stream and Phases 1–5 in the sandbox, including the phone remote alongside the desktop. The branch is pushed; before merging to `main`, check Phases 2–3 on a live stream (M, Ad over, Ctrl+Z; the controls bar) and that Training Data mode keeps the selection after labeling.
+Feature 08 was merged into `main` on 2026-12-12 after sandbox testing and some live use. Next: feature 10 (`10windows_sketch.md`, drafted and awaiting review) splits the app's modes into a main window with Auto mute and Bulk capture switches, a separate Review window, and menus; then tools for finding mislabeled training data.
 
 ## Feature index
 
@@ -27,6 +28,7 @@ Feature 08 (the same corrections in the desktop's Monitor mode, plus a live grid
 | 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | `07phone_remote_notes.md` |
 | 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` | `08desktop_corrections_plan.md` | `08desktop_corrections_notes.md` |
 | 09 | Sandbox: synthetic frames and throwaway storage for testing the UI | `09sandbox_sketch.md` | `09sandbox_plan.md` | `09sandbox_notes.md` |
+| 10 | Windows: Auto mute and Bulk capture switches in the main window, a separate Review window, menus (sketch drafted, awaiting review) | `10windows_sketch.md` | — | — |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 
@@ -61,6 +63,7 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 ## Open items
 
 - **Choosing a model in Settings doesn't load it until restart (suspected, not checked in the app).** `SettingsDialog._on_accept` saves the settings before emitting `settings_changed`. So `HushApp._apply_settings` compares the new model with the value that was just saved, always finds them equal, and never loads the model. The Models button is unaffected.
+- **Tune the override after Wrong mute.** Each one logs `Wrong-mute override ended by … after N frames (S s): longest content run …, longest ad run ignored …`. After a few games with athlete bios, check whether `WRONG_MUTE_HOLD_S` (30 s) is too short or too long.
 - **Tune the Missed ad start guess.** Each Mark logs `Missed ad marked: N frames; start guess=…, moved ±K frames`. Once there are enough of those lines, check how often the change-point guess lands within a frame or two of where the start ends up, and adjust `CHANGE_POINT_MAX_RATIO` in `corrections.py` if needed.
 - **Trained models only load with the scikit-learn version that trained them.** They're pickled, and `pyproject.toml` allows any `scikit-learn>=1.3`. A 1.8.0 model fails under 1.9.1 with `No module named '_loss'`, so an upgrade (for example, `uv run` re-syncing `.venv`) breaks every existing model. Options: pin scikit-learn, record the version in the bundle and warn on mismatch, or save models in a version-independent form.
 - **SQLite connections are never closed explicitly.** `LabelStore` has no `close()`. `train.py`, `model_browser.py`, `train_dialog.py` and `settings_dialog.py` each open their own connection and rely on garbage collection to close it. That causes an intermittent `ResourceWarning` in the test suite.
