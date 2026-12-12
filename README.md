@@ -266,6 +266,7 @@ hush/
 │   ├── train_worker.py       Background training thread
 │   ├── model_browser.py      Model browser UI
 │   ├── mute_fsm.py           Mute state machine
+│   ├── grid_widgets.py       Frame tiles and the zoom view
 │   ├── monitor_bar.py        What the Monitor bar and header show, from named states
 │   ├── label_store.py        SQLite persistence layer
 │   ├── selection.py          Multi-select helpers
@@ -284,6 +285,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-507 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+510 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

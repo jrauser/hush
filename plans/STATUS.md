@@ -13,7 +13,7 @@ Shipped: features 01–09. The working system is the v2 Chrome extension + PyQt6
 
 See `README.md` for how to use it.
 
-Feature 08 was merged into `main` on 2026-12-12 after sandbox testing and some live use. Next: feature 10 (`10windows_sketch.md`, drafted and awaiting review) splits the app's modes into a main window with Auto mute and Bulk capture switches, a separate Review window, and menus; then tools for finding mislabeled training data.
+Feature 08 was merged into `main` on 2026-12-12 after sandbox testing and some live use. Next: feature 10 (`10windows_plan.md`, in progress on the `windows` branch) splits the app's modes into a main window with Auto mute and Bulk capture switches, a separate Review window, and menus; then tools for finding mislabeled training data.
 
 ## Feature index
 
@@ -28,7 +28,7 @@ Feature 08 was merged into `main` on 2026-12-12 after sandbox testing and some l
 | 07 | Phone remote: fix wrong mutes and missed ads from a phone | `07phone_remote_sketch.md` | `07phone_remote_plan.md` | `07phone_remote_notes.md` |
 | 08 | Desktop corrections: Wrong mute, Missed ad and Retrain in the desktop Monitor mode | `08desktop_corrections_sketch.md` | `08desktop_corrections_plan.md` | `08desktop_corrections_notes.md` |
 | 09 | Sandbox: synthetic frames and throwaway storage for testing the UI | `09sandbox_sketch.md` | `09sandbox_plan.md` | `09sandbox_notes.md` |
-| 10 | Windows: Auto mute and Bulk capture switches in the main window, a separate Review window, menus (sketch drafted, awaiting review) | `10windows_sketch.md` | — | — |
+| 10 | Windows: Auto mute and Bulk capture switches in the main window, a separate Review window, menus (in progress, Phase 1 of 5 built; branch `windows`) | `10windows_sketch.md` | `10windows_plan.md` | `10windows_notes.md` |
 
 Features 01–02 (the v1 scripts) were deleted in `459e4e6`. Their docs are kept for history.
 
@@ -44,6 +44,7 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - `src/hush/corrections.py`: pure logic for correcting the monitor. Finds the frames behind the last mute, and guesses where a missed ad started.
 - `src/hush/remote_server.py`, `remote_page.html`: the phone remote, a separate opt-in FastAPI server on the LAN. Turn it on with Settings → Phone remote (off by default; default port 5150; takes effect immediately) or `--remote-port`.
 - `src/hush/mute_fsm.py`: the mute state machine (pure logic); its state is one `MuteMode`.
+- `src/hush/grid_widgets.py`: frame tiles (with the status tag), placeholders, the zoom view and the thumbnail cache, shared by the Monitor grid and (soon) the Review window.
 - `src/hush/monitor_bar.py`: what the Monitor bar and header show, as pure functions of a `MonitorState` snapshot. `tests/test_monitor_bar.py` checks rules over every combination of states.
 - `src/hush/sandbox.py`: sandbox mode (`--sandbox`). `SyntheticSource` stands in for `HushServer` and makes frames on a timer (frame number plus an emoji for the true label); `SandboxPaths` and `check_sandbox_paths` keep every write inside `/tmp/hush_sandbox_*`.
 - `src/hush/train.py`, `train_worker.py`, `train_dialog.py`, `model_browser.py`: training and model management. `TrainWorker` runs training off the GUI thread for both the Train dialog and the phone's Retrain.

@@ -1,0 +1,375 @@
+"""Frame tiles and the zoom view, shared by the Monitor grid and the Review window.
+
+A tile shows a frame's image, its prediction (or label) as a colored border and
+caption, and whether it's selected (a blue ring and check badge, drawn apart
+from the prediction color).
+"""
+
+import os
+from typing import Optional
+
+from PyQt6.QtCore import QAbstractAnimation, QPoint, QPropertyAnimation, Qt, pyqtSignal
+from PyQt6.QtGui import QFont, QPixmap, QPixmapCache
+from PyQt6.QtWidgets import (
+    QDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QVBoxLayout,
+    QWidget,
+)
+
+from hush.frame_pipeline import FrameResult
+
+LABEL_COLORS = {
+    "ad": "#c0392b",
+    "content": "#27ae60",
+    "neither": "#7f8c8d",
+    "ignore": "#8e44ad",
+    None: "#bdc3c7",
+}
+UNCERTAIN_COLOR = "#e67e22"
+
+# Selection is shown the macOS way, in a blue that no prediction uses, around
+# the tile rather than instead of its prediction color.
+SELECTION_COLOR = "#0a84ff"
+SELECTION_TINT = "#cce4ff"
+SELECTION_RING = 3          # px of blue ring
+SELECTION_GAP = 2           # px of tint between the ring and the tile
+SELECTION_SPACE = SELECTION_RING + SELECTION_GAP
+SELECTION_BADGE_SIZE = 22
+SELECTION_BADGE_INSET = 4
+
+THUMB_SIZE = 140
+TILE_W = THUMB_SIZE + 10    # a tile: image, caption and prediction border
+CAPTION_H = 26              # the footer under the image
+CAPTION_FONT_PT = 12
+TAG_FONT_PT = 11
+TILE_IMAGE_H = THUMB_SIZE - 10
+TILE_CHROME = 12            # border, margins, spacing and a little air
+TILE_H = TILE_IMAGE_H + CAPTION_H + TILE_CHROME
+GRID_PADDING = 4
+CELL_W = TILE_W + 2 * SELECTION_SPACE + GRID_PADDING
+CELL_H = TILE_H + 2 * SELECTION_SPACE + GRID_PADDING
+GRID_MARGIN = 8
+FADE_S = 0.25  # frames fade into the grid, and out of the strip, over this long
+
+# The footer's status tag says what Hush has stored for a frame.
+TAG_LABELED = "labeled"   # you labeled it
+
+
+def thumbnail(path: str, width: int, height: int) -> QPixmap:
+    """The image at `path` scaled to fit, cached: the grid redraws often.
+
+    The key includes the file's modification time, so a changed file is
+    reloaded. A missing file gives a null pixmap.
+    """
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return QPixmap()
+    key = f"thumb:{width}x{height}:{mtime}:{path}"
+    pixmap = QPixmapCache.find(key)
+    if pixmap is None:
+        pixmap = QPixmap(path)
+        if not pixmap.isNull():
+            pixmap = pixmap.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+            QPixmapCache.insert(key, pixmap)
+    return pixmap
+
+
+def fade(widget: QWidget, start: float, end: float, seconds: float, on_done=None):
+    """Animate the widget's opacity from `start` to `end`."""
+    effect = QGraphicsOpacityEffect(widget)
+    effect.setOpacity(start)
+    widget.setGraphicsEffect(effect)
+    animation = QPropertyAnimation(effect, b"opacity", widget)
+    animation.setDuration(max(1, round(seconds * 1000)))
+    animation.setStartValue(start)
+    animation.setEndValue(end)
+    if on_done is not None:
+        animation.finished.connect(on_done)
+    animation.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+
+
+def status_tag(result: FrameResult) -> Optional[str]:
+    """What Hush has stored for the frame, for the footer; None if nothing yet."""
+    return TAG_LABELED if result.relabeled else None
+
+
+def prediction_color(result: FrameResult) -> str:
+    """The color that shows what the model (or the user) says a frame is."""
+    if result.uncertain and not result.relabeled:
+        return UNCERTAIN_COLOR
+    return LABEL_COLORS.get(result.display_label, LABEL_COLORS[None])
+
+
+class FrameThumb(QFrame):
+    """A single thumbnail in the grid. Works for both Live and Bulk modes.
+
+    For Live mode, displays classifier prediction and confidence.
+    For Bulk mode, displays the user-assigned label (or 'unlabeled').
+
+    The tile's border and caption always show the prediction (or label).
+    Selection is drawn separately: a blue ring and tint around the tile and a
+    check badge on the image.
+    """
+
+    pressed = pyqtSignal(int, bool, bool)  # index, shift held, ⌘ held
+    dragged = pyqtSignal(QPoint)           # the pointer's global position
+    released = pyqtSignal()
+
+    def __init__(self, result: FrameResult, idx: int,
+                 selected: bool = False, parent=None):
+        super().__init__(parent)
+        self.result = result
+        self.idx = idx
+        self.selected = False
+        self._badge: Optional[QLabel] = None
+        self.setFixedSize(TILE_W + 2 * SELECTION_SPACE, TILE_H + 2 * SELECTION_SPACE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(SELECTION_GAP, SELECTION_GAP, SELECTION_GAP, SELECTION_GAP)
+        outer.addWidget(self._build_tile(result))
+        self._style_selection()
+        self.set_selected(selected)
+
+    def set_selected(self, selected: bool):
+        """Show or hide the selection ring and badge, without rebuilding the tile."""
+        if selected == self.selected:
+            return
+        self.selected = selected
+        self._style_selection()
+        if selected:
+            self._badge = self._add_badge(self._img_label, self._pixmap)
+            self._badge.show()
+        elif self._badge is not None:
+            self._badge.setParent(None)
+            self._badge.deleteLater()
+            self._badge = None
+
+    def _style_selection(self):
+        ring, tint = (SELECTION_COLOR, SELECTION_TINT) if self.selected else ("transparent",) * 2
+        self.setStyleSheet(
+            f"FrameThumb {{ border: {SELECTION_RING}px solid {ring}; "
+            f"border-radius: 8px; background: {tint}; }}"
+        )
+
+    def _build_tile(self, result: FrameResult) -> QFrame:
+        display_label = result.display_label
+        border_color = prediction_color(result)
+
+        tile = QFrame()
+        tile.setObjectName("tile")
+        tile.setFixedSize(TILE_W, TILE_H)
+        tile.setStyleSheet(
+            f"QFrame#tile {{ border: 2px solid {border_color}; "
+            f"border-radius: 4px; background: #d5d8dc; }}"
+        )
+        layout = QVBoxLayout(tile)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(1)
+        layout.addWidget(self._build_image(result))
+
+        layout.addWidget(self._build_caption(result, display_label, border_color))
+        return tile
+
+    @staticmethod
+    def _build_caption(result: FrameResult, display_label: Optional[str],
+                       color: str) -> QFrame:
+        """The footer: the label and P(ad), big enough to read at a glance."""
+        if display_label and result.prob_ad is not None:
+            text = f"{display_label}  {result.prob_ad:.0%}"
+        else:
+            text = display_label or "unlabeled"
+        caption = QFrame()
+        caption.setObjectName("caption")
+        caption.setFixedHeight(CAPTION_H)
+        caption.setStyleSheet(f"QFrame#caption {{ background: {color}; border-radius: 2px; }}")
+        row = QHBoxLayout(caption)
+        row.setContentsMargins(6, 0, 4, 0)
+        text_label = QLabel(text)
+        text_label.setObjectName("caption_text")
+        text_label.setFont(QFont("Helvetica", CAPTION_FONT_PT, QFont.Weight.Bold))
+        text_label.setStyleSheet("color: white; background: transparent;")
+        row.addWidget(text_label)
+        row.addStretch(1)
+        return caption
+
+    def _build_image(self, result: FrameResult) -> QLabel:
+        img_label = QLabel()
+        img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_label.setFixedSize(THUMB_SIZE, TILE_IMAGE_H)
+
+        pixmap = thumbnail(result.path, THUMB_SIZE, TILE_IMAGE_H)
+        if pixmap.isNull():
+            img_label.setText("[missing]")
+        else:
+            img_label.setPixmap(pixmap)
+        self._img_label, self._pixmap = img_label, pixmap
+        tag = status_tag(result)
+        if tag:
+            self._add_status_tag(img_label, pixmap, tag)
+        return img_label
+
+    @staticmethod
+    def _image_rect(img_label: QLabel, pixmap: QPixmap) -> tuple[int, int, int, int]:
+        """(left, top, right, bottom) of the image, which is centered in its label."""
+        width, height = img_label.width(), img_label.height()
+        image_w = pixmap.width() if not pixmap.isNull() else width
+        image_h = pixmap.height() if not pixmap.isNull() else height
+        left, top = (width - image_w) // 2, (height - image_h) // 2
+        return left, top, left + image_w, top + image_h
+
+    @classmethod
+    def _add_status_tag(cls, img_label: QLabel, pixmap: QPixmap, tag: str):
+        """What Hush has stored, in the image's top-left corner (the selection
+        check takes the top-right)."""
+        label = QLabel(tag, img_label)
+        label.setObjectName("status_tag")
+        label.setFont(QFont("Helvetica", TAG_FONT_PT, QFont.Weight.Bold))
+        label.setStyleSheet("color: white; background: rgba(0, 0, 0, 0.6); "
+                            "border-radius: 4px; padding: 1px 5px;")
+        label.adjustSize()
+        left, top, _, _ = cls._image_rect(img_label, pixmap)
+        label.move(left + SELECTION_BADGE_INSET, top + SELECTION_BADGE_INSET)
+
+    @staticmethod
+    def _add_badge(img_label: QLabel, pixmap: QPixmap) -> QLabel:
+        """A blue check in the image's top-right corner, as in Photos."""
+        badge = QLabel("\u2713", img_label)
+        badge.setObjectName("selection_badge")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(SELECTION_BADGE_SIZE, SELECTION_BADGE_SIZE)
+        badge.setStyleSheet(
+            f"background: {SELECTION_COLOR}; color: white; font-weight: bold; "
+            f"border: 2px solid white; border-radius: {SELECTION_BADGE_SIZE // 2}px;"
+        )
+        # The image is centered in the label, so place the badge on the image itself.
+        _, top, right, _ = FrameThumb._image_rect(img_label, pixmap)
+        badge.move(right - SELECTION_BADGE_SIZE - SELECTION_BADGE_INSET,
+                   top + SELECTION_BADGE_INSET)
+        return badge
+
+    def mousePressEvent(self, event):
+        modifiers = event.modifiers()
+        # On macOS, Qt reports ⌘ as the Control modifier.
+        self.pressed.emit(self.idx, bool(modifiers & Qt.KeyboardModifier.ShiftModifier),
+                          bool(modifiers & Qt.KeyboardModifier.ControlModifier))
+
+    def mouseMoveEvent(self, event):
+        # The pressed tile keeps getting moves while the button is down,
+        # wherever the pointer goes, so it reports them for the drag.
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self.dragged.emit(event.globalPosition().toPoint())
+
+    def mouseReleaseEvent(self, event):
+        self.released.emit()
+
+
+class PlaceholderThumb(QFrame):
+    """An empty dashed-border cell for unfilled grid positions."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(TILE_W + 2 * SELECTION_SPACE, TILE_H + 2 * SELECTION_SPACE)
+        self.setStyleSheet(  # the margin lines it up with a tile, not its selection ring
+            f"PlaceholderThumb {{ border: 2px dashed #bdc3c7; border-radius: 4px; "
+            f"background: transparent; margin: {SELECTION_SPACE}px; }}"
+        )
+
+
+# ── Zoom window ──────────────────────────────────────────────────────────────
+
+class ZoomWindow(QDialog):
+    """Full-size image viewer with arrow-key navigation and relabeling.
+
+    Labeling advances to the next frame rather than closing the window, so
+    the user can work through a sequence without re-opening zoom each time.
+    The ``navigated`` signal fires whenever the displayed frame changes so
+    the background grid can track the selection.
+    """
+
+    relabeled = pyqtSignal(int, str)    # (index_in_items, label)
+    deleted = pyqtSignal(int)           # index_in_items
+    navigated = pyqtSignal(object)      # FrameResult currently displayed
+    undo_requested = pyqtSignal()
+
+    def __init__(self, items: list[FrameResult], start_idx: int, parent=None):
+        super().__init__(parent)
+        self._items = items
+        self._idx = start_idx
+        self.setWindowTitle("Zoom")
+        self.resize(900, 700)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        self._img_label = QLabel()
+        self._img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._img_label.setStyleSheet("background: black;")
+        layout.addWidget(self._img_label, stretch=1)
+
+        self._info_label = QLabel()
+        self._info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._info_label.setFont(QFont("Helvetica", 11))
+        self._info_label.setStyleSheet(
+            "padding: 6px; background: #1a252f; color: #ecf0f1;"
+        )
+        layout.addWidget(self._info_label)
+
+        self._show(self._idx)
+
+    def _show(self, idx: int):
+        if idx < 0 or idx >= len(self._items):
+            return
+        self._idx = idx
+        item = self._items[idx]
+
+        pixmap = QPixmap(item.path)
+        if not pixmap.isNull():
+            scaled = pixmap.scaled(
+                self._img_label.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._img_label.setPixmap(scaled)
+        else:
+            self._img_label.setText("[cannot load image]")
+
+        label = item.user_label or item.pred_label or "unlabeled"
+        fname = os.path.basename(item.path)
+        self._info_label.setText(f"{fname}  [{label}]")
+        self.setWindowTitle(f"{fname}  [{label}]")
+        self.navigated.emit(item)
+
+    def keyPressEvent(self, event):
+        key = event.text().lower()
+        label_map = {"a": "ad", "c": "content", "n": "neither", "x": "ignore"}
+
+        if key in label_map:
+            self.relabeled.emit(self._idx, label_map[key])
+            self._items.pop(self._idx)
+            if not self._items:
+                self.close()
+            elif self._idx < len(self._items):
+                self._show(self._idx)   # next item slid into this position
+            else:
+                self._show(self._idx - 1)
+        elif key == "d":
+            self.deleted.emit(self._idx)
+            # Advance or close
+            if self._idx < len(self._items) - 1:
+                self._show(self._idx)  # items list was modified externally
+            elif self._idx > 0:
+                self._show(self._idx - 1)
+            else:
+                self.close()
+        elif event.key() == Qt.Key.Key_Left:
+            self._show(self._idx - 1)
+        elif event.key() == Qt.Key.Key_Right:
+            self._show(self._idx + 1)
+        elif event.key() == Qt.Key.Key_Escape:
+            self.close()
+        elif (event.key() == Qt.Key.Key_Z and
+              event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self.undo_requested.emit()
+        else:
+            super().keyPressEvent(event)

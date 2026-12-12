@@ -14,10 +14,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QPoint, Qt  # noqa: E402
 from PyQt6.QtGui import QKeyEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QFrame, QLabel  # noqa: E402
 
 from hush.server import FrameData  # noqa: E402
-from hush.v2app import MODE_BULK, MODE_LIVE, SELECTION_COLOR, FrameThumb, HushApp  # noqa: E402
+from hush.grid_widgets import SELECTION_COLOR, TAG_LABELED, FrameThumb  # noqa: E402
+from hush.v2app import MODE_BULK, MODE_LIVE, HushApp  # noqa: E402
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes  # noqa: E402
 
 
@@ -457,7 +458,7 @@ class TestSelectionLook:
 
     def test_selection_keeps_the_prediction_color(self, make_app):
         selected, plain = (self._thumb(make_app, s) for s in (True, False))
-        caption = [t.findChild(QLabel, "caption").styleSheet() for t in (selected, plain)]
+        caption = [t.findChild(QFrame, "caption").styleSheet() for t in (selected, plain)]
         assert caption[0] == caption[1]
 
 
@@ -951,4 +952,28 @@ class TestDragSurvivesNewFrames:
         _feed(app, 1)
         assert thumbs[2] not in app._grid_children
         assert not app._pointer_down
+
+
+class TestFooter:
+    def _thumb(self, make_app, relabel=False):
+        app = make_app()
+        _feed(app, 1)
+        frame = _newest(app)
+        if relabel:
+            app._on_thumb_clicked(0)
+            _press(app, Qt.Key.Key_C, "c")
+        return FrameThumb(frame, idx=0)
+
+    def test_a_labeled_frame_says_so(self, make_app):
+        thumb = self._thumb(make_app, relabel=True)
+        assert thumb.findChild(QLabel, "status_tag").text() == TAG_LABELED
+        assert thumb.findChild(QLabel, "caption_text").text().startswith("content")
+
+    def test_an_unstored_frame_has_no_tag(self, make_app):
+        thumb = self._thumb(make_app)
+        assert thumb.findChild(QLabel, "status_tag") is None
+
+    def test_the_footer_text_is_readable(self, make_app):
+        thumb = self._thumb(make_app)
+        assert thumb.findChild(QLabel, "caption_text").font().pointSize() >= 12
 
