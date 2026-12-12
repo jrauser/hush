@@ -122,8 +122,15 @@ class TestState:
         state = client.get("/api/state").json()
         assert state["status"] == "MUTED"
         assert state["can_fix_mute"] is True
+        assert state["can_start_missed_ad"] is False
         assert state["frames"][0]["frame_id"] == "a.jpg"
         assert state["last_action"] is None
+
+
+    def test_says_whether_a_missed_ad_can_start(self, server, client):
+        server.publish(RemoteSnapshot.from_monitor(
+            "LIVE", "LIVE", [_frame("/x/a.jpg")], None, False, can_start_missed_ad=True))
+        assert client.get("/api/state").json()["can_start_missed_ad"] is True
 
 
 class TestThumbs:

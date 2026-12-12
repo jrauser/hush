@@ -1,4 +1,6 @@
-from hush.mute_fsm import MuteFSM
+from hush.mute_fsm import (
+    HOLD_ENDED_BY_CONTENT, HOLD_ENDED_BY_MANUAL_MUTE, HOLD_ENDED_BY_USER, MuteFSM,
+)
 
 
 class TestInitialState:
@@ -191,3 +193,146 @@ class TestFullCycle:
         assert fsm.update('content') is None
         assert fsm.update('content') == 'unmute'
         assert fsm.muted is False
+
+
+class TestHoldUnmuted:
+    """After a Wrong mute: stay unmuted until a long run of content."""
+
+    def _held(self, content_run=5):
+        fsm = MuteFSM(mute_delay=2, unmute_delay=3)
+        fsm.update('ad')
+        fsm.update('ad')  # mutes
+        fsm.hold_unmuted(content_run)
+        return fsm
+
+    def test_unmutes_at_once(self):
+        fsm = self._held()
+        assert not fsm.muted
+        assert fsm.hold is not None
+
+    def test_ignores_ad_runs(self):
+        fsm = self._held()
+        for _ in range(10):
+            assert fsm.update('ad') is None
+        assert not fsm.muted
+
+    def test_a_short_content_run_does_not_end_it(self):
+        fsm = self._held(content_run=5)
+        for label in ['content'] * 4 + ['ad', 'ad']:
+            assert fsm.update(label) is None
+        assert not fsm.muted
+        assert fsm.hold is not None
+
+    def test_a_long_enough_content_run_ends_it(self):
+        fsm = self._held(content_run=5)
+        for _ in range(5):
+            fsm.update('content')
+        assert fsm.hold is None
+        assert not fsm.override
+        fsm.update('ad')
+        assert fsm.update('ad') == 'mute'  # back to normal
+
+    def test_content_before_the_hold_does_not_count(self):
+        fsm = MuteFSM(mute_delay=2, unmute_delay=3)
+        for _ in range(4):
+            fsm.update('content')
+        fsm.hold_unmuted(5)
+        fsm.update('content')
+        assert fsm.hold is not None
+
+    def test_keeps_stats(self):
+        fsm = self._held(content_run=5)
+        for label in ['content', 'content', 'ad', 'ad', 'ad', 'content']:
+            fsm.update(label)
+        assert fsm.hold.frames == 6
+        assert fsm.hold.longest_content_run == 2
+        assert fsm.hold.longest_ad_run == 3
+
+    def test_a_later_manual_unmute_uses_the_usual_delay(self):
+        fsm = self._held(content_run=5)
+        for _ in range(5):
+            fsm.update('content')  # the hold ends
+        fsm.update('ad')
+        fsm.update('ad')  # mutes
+        fsm.update('ad', user_unmuted=True)
+        for _ in range(3):
+            fsm.update('content')
+        assert not fsm.override
+
+    def test_a_manual_mute_ends_it(self):
+        fsm = self._held()
+        fsm.update('content', user_muted=True)
+        assert fsm.muted
+        assert fsm.hold is None
+
+
+class TestHoldControls:
+    def _held(self, content_run=5):
+        fsm = MuteFSM(mute_delay=2, unmute_delay=3)
+        fsm.hold_unmuted(content_run)
+        return fsm
+
+    def test_frames_remaining_counts_down_and_restarts_on_ad(self):
+        fsm = self._held(content_run=5)
+        assert fsm.override_frames_remaining() == 5
+        fsm.update('content')
+        fsm.update('content')
+        assert fsm.override_frames_remaining() == 3
+        fsm.update('ad')
+        assert fsm.override_frames_remaining() == 5
+
+    def test_no_frames_remaining_without_an_override(self):
+        assert MuteFSM().override_frames_remaining() == 0
+
+    def test_cancel_goes_back_to_normal(self):
+        fsm = self._held()
+        hold = fsm.hold
+        fsm.cancel_override()
+        assert fsm.hold is None and not fsm.override
+        assert hold.ended_by == HOLD_ENDED_BY_USER
+        fsm.update('ad')
+        assert fsm.update('ad') == 'mute'
+
+    def test_records_how_it_ended(self):
+        fsm = self._held(content_run=2)
+        hold = fsm.hold
+        fsm.update('content')
+        fsm.update('content')
+        assert hold.ended_by == HOLD_ENDED_BY_CONTENT
+        fsm = self._held()
+        hold = fsm.hold
+        fsm.update('content', user_muted=True)
+        assert hold.ended_by == HOLD_ENDED_BY_MANUAL_MUTE
+
+
+class TestAnyOverride:
+    """The countdown and Cancel work for every unmuted override, not just a Wrong mute's."""
+
+    def _manually_unmuted(self):
+        fsm = MuteFSM(mute_delay=2, unmute_delay=3)
+        fsm.update('ad')
+        fsm.update('ad')  # mutes
+        fsm.update('ad', user_unmuted=True)
+        return fsm
+
+    def test_a_manual_unmute_counts_down_its_own_run(self):
+        fsm = self._manually_unmuted()
+        assert fsm.override and fsm.hold is None
+        assert fsm.override_frames_remaining() == 3
+        fsm.update('content')
+        assert fsm.override_frames_remaining() == 2
+
+    def test_a_manual_unmute_can_be_cancelled(self):
+        fsm = self._manually_unmuted()
+        fsm.cancel_override()
+        assert not fsm.override
+        fsm.update('ad')
+        assert fsm.update('ad') == 'mute'
+
+    def test_a_muted_override_has_no_countdown_and_is_not_cancelled(self):
+        fsm = MuteFSM()
+        fsm.update('content', user_muted=True)
+        assert fsm.override_is_muted
+        assert fsm.override_frames_remaining() == 0
+        fsm.cancel_override()
+        assert fsm.override and fsm.muted

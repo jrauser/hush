@@ -79,3 +79,15 @@ def test_must_thaw_only_for_frames_on_screen():
     display.freeze(history, frame_count=6)
     assert display.must_thaw_before_evicting(history[-1])
     assert not display.must_thaw_before_evicting(history[0])  # never shown
+
+
+def test_new_frames_newest_first():
+    history = _frames(6)
+    display = LiveDisplay(SIZE)
+    display.freeze(history, frame_count=6)
+    history += _frames(3, start=6)
+    assert display.new_frames(history) == history[::-1][:3]
+
+
+def test_no_new_frames_when_not_frozen():
+    assert LiveDisplay(SIZE).new_frames(_frames(6)) == []

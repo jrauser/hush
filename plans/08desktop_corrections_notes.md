@@ -113,3 +113,65 @@ Trying the first version in the sandbox showed two problems (see the plan's "Pha
 - **Phone and desktop together** work: a range started or nudged on the phone shows on the desktop, and marking or cancelling on either side releases the desktop grid.
 - **A very long ad** shows 40 frames while it plays (the grid is still running) and the whole range, up to the 150-frame history, after Ad over. As intended.
 - **Still to try before merging to `main`:** Phases 2–3 on a live stream, and Training Data mode keeping the selection after a label.
+
+## Selection look (2026-12-12)
+
+Selected frames used to turn yellow: the border and caption took `SELECTED_COLOR` instead of the prediction color. Yellow read as one more prediction color, and it hid the prediction of the frames you selected. Selection is now drawn the macOS way, separately from the prediction:
+
+- a 3 px blue (`#0a84ff`) ring with a light-blue tint around the tile, and a blue check badge in the image's top-right corner, as in Photos;
+- the tile's border and caption keep the prediction (or label) color;
+- each grid cell grew by 10 px (`SELECTION_SPACE` on each side) so the ring has room; placeholders use a matching margin so they line up with tiles.
+
+The caption's "✓ corrected" mark and the badge's check are the same symbol; they're in different places and look different, so I left it.
+
+## Phase 4: instructions and a live strip (2026-12-12)
+
+- Built as planned. The notice texts are constants (`HELD_GRID_TEXT`, `MISSED_AD_PLAYING_TEXT`, `MISSED_AD_OVER_TEXT`) so the tests check the exact wording.
+- `_prediction_color(result)` is now the one rule for a frame's color, shared by `FrameThumb` and `LiveStrip`.
+- **Found while checking it offscreen:**
+  - The strip widened the window without end: each thumbnail raised its minimum width, which raised the window's width, which raised its capacity. It now has a horizontal size policy of `Ignored`, so it takes the window's width and never sets it.
+  - Old strip thumbnails piled up as slivers. `deleteLater` waits for the event loop, so until then they stayed in the layout; they're now removed from it at once. A test feeds frames without running the event loop to catch this.
+  - "Still capturing · waiting for the next frame" didn't fit; it's now "no new frames yet".
+- Tests: `LiveDisplay.new_frames`; the notice text in each state; `TestLiveStrip` (reserved row, waiting, newest first, drops the oldest but counts all, empties on release, never widens the window, hidden outside Monitor). 412 tests.
+
+### A bar that changes with each step (2026-12-12)
+
+- Built as in the plan: the first button steps Missed ad → Ad over → Mark as ad (`_flow_button_text`, `_on_flow_button`); Wrong mute hides during a missed ad; one Esc button reads Cancel or Resume and calls `_on_escape`, which the Esc key now shares; Retrain sits at the right end and is disabled during a missed ad.
+- The first Cancel/Resume gray (`#7f8c8d`) was too close to the disabled gray (`#95a5a6`), so they looked disabled next to a disabled Wrong mute. They're dark slate (`#34495e`) now.
+- Tests: `TestBarSteps` checks the visible buttons and Retrain's state at each step, and that the first button, Cancel and Resume do the right thing. 419 tests.
+
+### No missed ad while Hush has muted (2026-12-12)
+
+- `_can_start_missed_ad()` is the one rule; `_start_missed_ad` refuses (and logs) otherwise, so the desktop button, the M key and the phone all follow it. The desktop button's tooltip says why it's off; the phone's state has `can_start_missed_ad` and its button disables.
+- The old path where a start while muted left the audio alone is gone: a start always mutes now. Its phone test became "start is refused while Hush has muted".
+- Tests: the button's state and tooltip, M doing nothing, re-enabling once Hush unmutes, a missed ad under way still finishing after the model mutes, and the phone state field. 424 tests. The phone page itself wasn't looked at.
+
+## Phase 5: a longer hold after Wrong mute (2026-12-12)
+
+- Prompted by athlete bios, where the prediction flaps: a Wrong mute's override used to end after 3 content frames, and the next 2 ad frames muted again, several times per bio. Folded into 08 rather than a new feature, since it's one rule about the Wrong mute button and 08 isn't merged.
+- Built as planned: `MuteFSM.hold_unmuted(content_run)` and `HoldStats`; `WRONG_MUTE_HOLD_S` = 30 in `v2app.py`; Wrong mute calls the hold directly instead of setting `_pending_user_unmuted`, and starts it even when Hush had already unmuted.
+- The FSM stays free of I/O: it keeps the stats, and `_on_frame_live` logs them when `fsm.hold` changes ("Wrong-mute hold ended by steady content after N frames (S s): longest content run …, longest ad run ignored …").
+- **Not handled:** undoing a Wrong mute leaves the hold running. At worst Hush stays unmuted until 30 s of content, which is harmless; left as is.
+- Tests: `TestHoldUnmuted` (8) in `test_mute_fsm.py`; a flapping bio replayed through the phone handlers never mutes; the hold length follows the interval; the end of a hold is logged. 435 tests.
+- **To check on a live stream:** the log lines during and after a bio, to see whether 30 s is right.
+
+### Override notice and Cancel override (2026-12-12)
+
+- The notice says how many seconds of steady content are left (`MuteFSM.hold_frames_remaining` × interval). An ad prediction restarts the count; that's fine, it just says how long.
+- **Cancel override** appears only during the override and calls `MuteFSM.end_hold`, which logs "ended by the user". `HoldStats.ended_by` now records how every override ended (steady content, a manual mute, the user), set by the FSM rather than guessed by the app.
+- Wording follows the UI: the header says OVERRIDE, so the button and notice do too, and so do the log lines. The notice wording came from review, with "Wrong mute" capitalized to match the button.
+- Tests: frames remaining and its restart on an ad, `end_hold`, `ended_by` for each way out, the notice text, the button's visibility and effect. 442 tests.
+
+### Every override is shown (2026-12-12)
+
+- **Bug from the sandbox:** after Wrong mute → Missed ad → Ad over (or Cancel), the header said OVERRIDE with nothing in the bar and no way out while ads were predicted. Cause: there are two kinds of unmuted override. Missed ad's mute ended the Wrong-mute override, and Ad over's unmute started the ordinary one (from a manual unmute, 3 content frames), which the bar didn't know about. Reproduced in a test before fixing.
+- `MuteFSM.override_frames_remaining()` and `cancel_override()` now work for any unmuted override (replacing the hold-only versions); `override_is_muted` tells the bar which kind it is. The notice picks its text from the kind: Wrong mute, an unmute, or a manual mute (no countdown and no Cancel; it ends when you unmute).
+- Missed ad stays enabled during an override, deliberately: it's the remedy for a real ad after a bio.
+- Tests: `TestAnyOverride` (FSM), and `TestEveryOverrideIsShown` replays the stuck sequence, checks the manual-mute notice, and that Missed ad is available. 448 tests.
+
+### Wrong mute only while it's current (2026-12-12)
+
+- From the sandbox: Wrong mute was lit while Hush was LIVE and unmuted. That was by design (07 let you fix a mute after Hush unmuted on its own, until it aged out of the 5-minute history), but it left the button lit for minutes after every correct mute, and a late press now starts the 30 s override.
+- Now `_fixable_mute_episode()` returns the episode only while Hush is muted or within 5 s of its own unmute (counted in frames × interval; the first frame after the episode is the unmute). The bar, the W key and the phone's `can_fix_mute` all use it.
+- Not a bug the "every combination" refactor discussed earlier would catch: it was a policy question, not an inconsistency.
+- Tests: available 4 s after an unmute, not 6 s after (and W then does nothing), and however long Hush stays muted. 451 tests.

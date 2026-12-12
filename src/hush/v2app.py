@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStatusBar,
     QVBoxLayout,
     QWidget,
@@ -40,10 +41,11 @@ from PyQt6.QtWidgets import (
 )
 
 from hush.app_icon import app_icon
-from hush.corrections import MissedAdRange, last_mute_episode
+from hush.corrections import MissedAdRange, frames_for_seconds, last_mute_episode
 from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult, load_model
 from hush.label_store import LabelStore, read_setting
 from hush.live_display import LiveDisplay
+from hush.mute_fsm import HoldStats
 from hush.selection import SelectionManager
 from hush.remote_server import (
     CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
@@ -77,19 +79,67 @@ LABEL_COLORS = {
     None: "#bdc3c7",
 }
 UNCERTAIN_COLOR = "#e67e22"
-SELECTED_COLOR = "#f1c40f"
+
+# Selection is shown the macOS way, in a blue that no prediction uses, around
+# the tile rather than instead of its prediction color.
+SELECTION_COLOR = "#0a84ff"
+SELECTION_TINT = "#cce4ff"
+SELECTION_RING = 3          # px of blue ring
+SELECTION_GAP = 2           # px of tint between the ring and the tile
+SELECTION_SPACE = SELECTION_RING + SELECTION_GAP
+SELECTION_BADGE_SIZE = 22
+SELECTION_BADGE_INSET = 4
 
 THUMB_SIZE = 140
+STRIP_THUMB_W = THUMB_SIZE // 2          # half width: a quarter of a frame's area
+STRIP_THUMB_H = STRIP_THUMB_W * 9 // 16
+STRIP_BORDER = 2
+STRIP_SPACING = 4
+STRIP_CELL_W = STRIP_THUMB_W + 2 * STRIP_BORDER + STRIP_SPACING
+STRIP_LABEL_W = 270
+STRIP_MARGIN = 12
+STRIP_HEIGHT = STRIP_THUMB_H + 2 * STRIP_BORDER + 8
+TILE_W = THUMB_SIZE + 10    # a tile: image, caption and prediction border
+TILE_H = THUMB_SIZE + 28
 GRID_PADDING = 4
-CELL_W = THUMB_SIZE + 10 + GRID_PADDING
-CELL_H = THUMB_SIZE + 28 + GRID_PADDING
+CELL_W = TILE_W + 2 * SELECTION_SPACE + GRID_PADDING
+CELL_H = TILE_H + 2 * SELECTION_SPACE + GRID_PADDING
 GRID_MARGIN = 8
 HISTORY_SIZE = 150        # frames kept (5 min at 2 s); the phone shows all of them
 LIVE_DISPLAY_SIZE = 40    # newest frames shown in the desktop grid
 REMOTE_STATUS_NOT_MONITORING = "NOT MONITORING"
 RETRAIN_NOTES = "Retrained from Hush's Retrain button"
+# The first button of the Monitor bar steps through the missed-ad flow.
 MISSED_AD_BUTTON_TEXT = "Missed ad (M)"
 AD_OVER_BUTTON_TEXT = "Ad over (M)"
+MARK_AS_AD_BUTTON_TEXT = "Mark as ad (A)"
+FLOW_BUTTON_TOOLTIPS = {
+    MISSED_AD_BUTTON_TEXT: "Mute now and start marking an ad Hush missed",
+    AD_OVER_BUTTON_TEXT: "The ad is over: unmute, then check which frames it covered",
+    MARK_AS_AD_BUTTON_TEXT: "Label the selected frames as ad",
+}
+ALREADY_MUTED_TOOLTIP = ("Hush has already muted, so the ad wasn't missed. If it muted late, "
+                        "select the early frames and press A.")
+CANCEL_OVERRIDE_BUTTON_TEXT = "Cancel override"
+CANCEL_BUTTON_TEXT = "Cancel (Esc)"
+RESUME_BUTTON_TEXT = "Resume (Esc)"
+HELD_GRID_TEXT = "Grid held while frames are selected"
+WRONG_MUTE_OVERRIDE_TEXT = ("In OVERRIDE after Wrong mute, normal operation resumes after"
+                            " {seconds}s more of steady content")
+UNMUTE_OVERRIDE_TEXT = ("In OVERRIDE after an unmute, normal operation resumes after"
+                        " {seconds}s more of steady content")
+MUTE_OVERRIDE_TEXT = "In OVERRIDE after a manual mute, normal operation resumes when you unmute"
+MISSED_AD_PLAYING_TEXT = "Missed ad \u00b7 collecting the ad's frames"
+MISSED_AD_OVER_TEXT = ("Missed ad \u00b7 {n_frames} \u00b7 click a frame to move the first or"
+                       " last frame")
+# After a Wrong mute, stay unmuted until this much content in a row. Wrong
+# mutes now come almost only from athlete bios, where the prediction flaps,
+# and a bio usually cuts back to the game, not to an ad. So holding too long
+# rarely costs anything (Missed ad covers it), while too short means
+# another wrong mute.
+WRONG_MUTE_HOLD_S = 30
+# Wrong mute stays available this long after Hush unmutes on its own.
+WRONG_MUTE_GRACE_S = 5
 MISSED_AD_CONTEXT_FRAMES = 4  # shown before a missed ad's start when the grid holds still
 TRAIN_STAGE_TEXT = {"extracting": "extracting features", "training": "cross-validating"}
 SLIDE_DURATION_MS = 300
@@ -146,11 +196,22 @@ def _mute_frame_id(episode: list[FrameResult]) -> str:
 
 # ── Thumbnail widget ──────────────────────────────────────────────────────────
 
+def _prediction_color(result: FrameResult) -> str:
+    """The color that shows what the model (or the user) says a frame is."""
+    if result.uncertain and not result.relabeled:
+        return UNCERTAIN_COLOR
+    return LABEL_COLORS.get(result.display_label, LABEL_COLORS[None])
+
+
 class FrameThumb(QFrame):
     """A single thumbnail in the grid. Works for both Live and Bulk modes.
 
     For Live mode, displays classifier prediction and confidence.
     For Bulk mode, displays the user-assigned label (or 'unlabeled').
+
+    The tile's border and caption always show the prediction (or label).
+    Selection is drawn separately: a blue ring and tint around the tile and a
+    check badge on the image.
     """
 
     clicked = pyqtSignal(int, bool)  # emits (index, shift_held)
@@ -160,49 +221,33 @@ class FrameThumb(QFrame):
         super().__init__(parent)
         self.result = result
         self._idx = idx
-        self.setFixedSize(THUMB_SIZE + 10, THUMB_SIZE + 28)
+        self.selected = selected
+        self.setFixedSize(TILE_W + 2 * SELECTION_SPACE, TILE_H + 2 * SELECTION_SPACE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        display_label = result.display_label
-        uncertain = result.uncertain and not result.relabeled
-
-        if selected:
-            border_color = SELECTED_COLOR
-        elif uncertain:
-            border_color = UNCERTAIN_COLOR
-        else:
-            border_color = LABEL_COLORS.get(display_label, "#bdc3c7")
-
-        border_width = 3 if selected else 2
+        ring, tint = (SELECTION_COLOR, SELECTION_TINT) if selected else ("transparent",) * 2
         self.setStyleSheet(
-            f"FrameThumb {{ border: {border_width}px solid {border_color}; "
+            f"FrameThumb {{ border: {SELECTION_RING}px solid {ring}; "
+            f"border-radius: 8px; background: {tint}; }}"
+        )
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(SELECTION_GAP, SELECTION_GAP, SELECTION_GAP, SELECTION_GAP)
+        outer.addWidget(self._build_tile(result))
+
+    def _build_tile(self, result: FrameResult) -> QFrame:
+        display_label = result.display_label
+        border_color = _prediction_color(result)
+
+        tile = QFrame()
+        tile.setObjectName("tile")
+        tile.setFixedSize(TILE_W, TILE_H)
+        tile.setStyleSheet(
+            f"QFrame#tile {{ border: 2px solid {border_color}; "
             f"border-radius: 4px; background: #d5d8dc; }}"
         )
-
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout(tile)
         layout.setContentsMargins(2, 2, 2, 2)
         layout.setSpacing(1)
-
-        # Thumbnail image
-        img_label = QLabel()
-        img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        img_label.setFixedSize(THUMB_SIZE, THUMB_SIZE - 10)
-
-        try:
-            pixmap = QPixmap(result.path)
-            if not pixmap.isNull():
-                pixmap = pixmap.scaled(
-                    THUMB_SIZE, THUMB_SIZE - 10,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                img_label.setPixmap(pixmap)
-            else:
-                img_label.setText("[missing]")
-        except Exception:
-            img_label.setText("[error]")
-
-        layout.addWidget(img_label)
+        layout.addWidget(self._build_image(result))
 
         # Caption
         corrected = "  \u2713" if result.relabeled else ""
@@ -213,6 +258,7 @@ class FrameThumb(QFrame):
         else:
             caption = "unlabeled"
         cap_label = QLabel(caption)
+        cap_label.setObjectName("caption")
         cap_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         cap_label.setFont(QFont("Helvetica", 9))
         cap_label.setStyleSheet(
@@ -220,10 +266,119 @@ class FrameThumb(QFrame):
             f"border-radius: 2px; padding: 1px;"
         )
         layout.addWidget(cap_label)
+        return tile
+
+    def _build_image(self, result: FrameResult) -> QLabel:
+        img_label = QLabel()
+        img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_label.setFixedSize(THUMB_SIZE, THUMB_SIZE - 10)
+
+        pixmap = QPixmap(result.path)
+        if pixmap.isNull():
+            img_label.setText("[missing]")
+        else:
+            pixmap = pixmap.scaled(
+                THUMB_SIZE, THUMB_SIZE - 10,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            img_label.setPixmap(pixmap)
+        if self.selected:
+            self._add_badge(img_label, pixmap)
+        return img_label
+
+    @staticmethod
+    def _add_badge(img_label: QLabel, pixmap: QPixmap):
+        """A blue check in the image's top-right corner, as in Photos."""
+        badge = QLabel("\u2713", img_label)
+        badge.setObjectName("selection_badge")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(SELECTION_BADGE_SIZE, SELECTION_BADGE_SIZE)
+        badge.setStyleSheet(
+            f"background: {SELECTION_COLOR}; color: white; font-weight: bold; "
+            f"border: 2px solid white; border-radius: {SELECTION_BADGE_SIZE // 2}px;"
+        )
+        # The image is centered in the label, so place the badge on the image itself.
+        width, height = img_label.width(), img_label.height()
+        image_w = pixmap.width() if not pixmap.isNull() else width
+        image_h = pixmap.height() if not pixmap.isNull() else height
+        right = (width + image_w) // 2
+        top = (height - image_h) // 2
+        badge.move(right - SELECTION_BADGE_SIZE - SELECTION_BADGE_INSET,
+                   top + SELECTION_BADGE_INSET)
 
     def mousePressEvent(self, event):
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         self.clicked.emit(self._idx, shift)
+
+
+class LiveStrip(QWidget):
+    """While the live grid is held, the frames arriving behind it.
+
+    A conveyor: newest on the left, the oldest dropping off the right end.
+    Its row stays reserved while the grid runs, so holding the grid never
+    pushes it down under the pointer.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(STRIP_HEIGHT)
+        # Take the window's width, never set it: capacity() follows the width,
+        # so a strip that grew with its frames would widen the window without end.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("background: #ecf0f1;")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(STRIP_MARGIN, 0, STRIP_MARGIN, 0)
+        layout.setSpacing(STRIP_SPACING)
+        self.count_label = QLabel()
+        self.count_label.setFixedWidth(STRIP_LABEL_W)
+        self.count_label.setFont(QFont("Helvetica", 12, QFont.Weight.Bold))
+        self.count_label.setStyleSheet("color: #7f8c8d;")
+        layout.addWidget(self.count_label)
+        self._frames_layout = QHBoxLayout()
+        self._frames_layout.setSpacing(STRIP_SPACING)
+        layout.addLayout(self._frames_layout)
+        layout.addStretch(1)
+        self.thumbs: list[QLabel] = []
+        self._shown: Optional[tuple[int, ...]] = None
+
+    def capacity(self) -> int:
+        return max(0, (self.width() - 2 * STRIP_MARGIN - STRIP_LABEL_W) // STRIP_CELL_W)
+
+    def show_frames(self, frames: Optional[list[FrameResult]]):
+        """Show `frames` (newest first), or nothing at all when None (the grid is running)."""
+        shown = None if frames is None else tuple(id(f) for f in frames[:self.capacity()])
+        if frames is None:
+            self.count_label.setText("")
+        elif frames:
+            self.count_label.setText(f"Still capturing \u00b7 {_plural(len(frames), 'new frame')}")
+        else:
+            self.count_label.setText("Still capturing \u00b7 no new frames yet")
+        if shown == self._shown:
+            return
+        self._shown = shown
+        for thumb in self.thumbs:
+            # Out of the layout now: deleteLater waits for the event loop.
+            self._frames_layout.removeWidget(thumb)
+            thumb.setParent(None)
+            thumb.deleteLater()
+        self.thumbs = [self._thumb(f) for f in (frames or [])[:self.capacity()]]
+        for thumb in self.thumbs:
+            self._frames_layout.addWidget(thumb)
+
+    @staticmethod
+    def _thumb(result: FrameResult) -> QLabel:
+        thumb = QLabel()
+        thumb.setFixedSize(STRIP_THUMB_W + 2 * STRIP_BORDER, STRIP_THUMB_H + 2 * STRIP_BORDER)
+        thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thumb.setStyleSheet(f"border: {STRIP_BORDER}px solid {_prediction_color(result)};")
+        pixmap = QPixmap(result.path)
+        if not pixmap.isNull():
+            thumb.setPixmap(pixmap.scaled(
+                STRIP_THUMB_W, STRIP_THUMB_H, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+        return thumb
 
 
 class PlaceholderThumb(QFrame):
@@ -231,10 +386,10 @@ class PlaceholderThumb(QFrame):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(THUMB_SIZE + 10, THUMB_SIZE + 28)
-        self.setStyleSheet(
-            "PlaceholderThumb { border: 2px dashed #bdc3c7; "
-            "border-radius: 4px; background: transparent; }"
+        self.setFixedSize(TILE_W + 2 * SELECTION_SPACE, TILE_H + 2 * SELECTION_SPACE)
+        self.setStyleSheet(  # the margin lines it up with a tile, not its selection ring
+            f"PlaceholderThumb {{ border: 2px dashed #bdc3c7; border-radius: 4px; "
+            f"background: transparent; margin: {SELECTION_SPACE}px; }}"
         )
 
 
@@ -605,26 +760,40 @@ class HushApp(QMainWindow):
         self._live_controls.setStyleSheet("background: #d5d8dc;")
         lc_layout = QHBoxLayout(self._live_controls)
         lc_layout.setContentsMargins(12, 6, 12, 6)
+        # Left: the corrections, changing with each step of a missed ad.
+        # Wrong mute is second so that hiding it moves nothing you'd click next.
+        self._missed_ad_btn = self._control_button(
+            MISSED_AD_BUTTON_TEXT, "#c0392b", FLOW_BUTTON_TOOLTIPS[MISSED_AD_BUTTON_TEXT],
+            self._on_flow_button)
+        lc_layout.addWidget(self._missed_ad_btn)
         self._wrong_mute_btn = self._control_button(
             "Wrong mute (W)", "#27ae60", "Unmute, and mark the frames behind the last mute as content",
             lambda: self._run_correction(self._fix_wrong_mute))
         lc_layout.addWidget(self._wrong_mute_btn)
-        self._missed_ad_btn = self._control_button(
-            MISSED_AD_BUTTON_TEXT, "#c0392b", "Mute now and start marking an ad Hush missed",
-            self._on_missed_ad_key)
-        lc_layout.addWidget(self._missed_ad_btn)
-        self._retrain_btn = self._control_button(
-            "Retrain", "#2980b9", "Train a new model with your corrections and switch to it",
-            lambda: self._run_correction(self._retrain))
-        lc_layout.addWidget(self._retrain_btn)
+        self._cancel_override_btn = self._control_button(
+            CANCEL_OVERRIDE_BUTTON_TEXT, "#2980b9",
+            "Stop waiting for steady content: mute on ad predictions again now",
+            lambda: self._run_correction(self._cancel_override))
+        lc_layout.addWidget(self._cancel_override_btn)
+        self._escape_btn = self._control_button(
+            CANCEL_BUTTON_TEXT, "#34495e", "Same as the Esc key", self._on_escape)
+        lc_layout.addWidget(self._escape_btn)
         lc_layout.addSpacing(12)
         self._paused_label = QLabel()
         self._paused_label.setFont(QFont("Helvetica", 13, QFont.Weight.Bold))
         self._paused_label.setStyleSheet("color: #c0392b;")
         lc_layout.addWidget(self._paused_label)
         lc_layout.addStretch(1)
+        # Right: Retrain acts on all the corrections, not one mistake.
+        self._retrain_btn = self._control_button(
+            "Retrain", "#2980b9", "Train a new model with your corrections and switch to it",
+            lambda: self._run_correction(self._retrain))
+        lc_layout.addWidget(self._retrain_btn)
         self._live_controls.setVisible(False)
         main_layout.addWidget(self._live_controls)
+        self._live_strip = LiveStrip()
+        self._live_strip.setVisible(False)
+        main_layout.addWidget(self._live_strip)
 
         # ── Thumbnail grid ───────────────────────────────────────────────
         self._scroll_area = QScrollArea()
@@ -737,10 +906,7 @@ class HushApp(QMainWindow):
         elif key == "z":
             self._open_zoom_for_last_clicked()
         elif event.key() == Qt.Key.Key_Escape:
-            if self._mode == MODE_LIVE and self._missed_ad is not None:
-                self._run_correction(self._cancel_missed_ad)
-            self._sel.clear()
-            self._render_grid()
+            self._on_escape()
         elif event.key() == Qt.Key.Key_Left and self._mode == MODE_BULK:
             self._prev_page()
         elif event.key() == Qt.Key.Key_Right and self._mode == MODE_BULK:
@@ -750,6 +916,13 @@ class HushApp(QMainWindow):
             self._select_all_visible()
         else:
             super().keyPressEvent(event)
+
+    def _on_escape(self):
+        """Esc or the Cancel / Resume button: drop a missed ad, clear the selection."""
+        if self._mode == MODE_LIVE and self._missed_ad is not None:
+            self._run_correction(self._cancel_missed_ad)
+        self._sel.clear()
+        self._render_grid()
 
     def _on_label_key_while_bracketing(self, label: str):
         """A marks the missed ad; any other label relabels the selection, then
@@ -1032,6 +1205,7 @@ class HushApp(QMainWindow):
         if self._pipeline.fsm._paused:
             return
 
+        hold = self._pipeline.fsm.hold
         result = self._pipeline.process_frame(
             image_bytes=frame_data.image_bytes,
             timestamp=frame_data.timestamp,
@@ -1040,6 +1214,8 @@ class HushApp(QMainWindow):
         )
         self._pending_user_unmuted = False
         self._pending_user_muted = False
+        if hold is not None and self._pipeline.fsm.hold is not hold:
+            self._log_hold_end(hold)
 
         # Evict oldest frame if needed
         if len(self._history) == self._history.maxlen:
@@ -1269,34 +1445,70 @@ class HushApp(QMainWindow):
         """Show the Monitor controls bar and keep its buttons in step with the app."""
         live = self._mode == MODE_LIVE
         self._live_controls.setVisible(live)
+        self._live_strip.setVisible(live)
         if not live:
             return
         monitoring = self._pipeline is not None
-        self._wrong_mute_btn.setEnabled(
-            monitoring and self._uncorrected_mute_episode() is not None)
         rng = self._missed_ad
-        playing = self._missed_ad_playing()
-        self._missed_ad_btn.setText(AD_OVER_BUTTON_TEXT if playing else MISSED_AD_BUTTON_TEXT)
-        self._missed_ad_btn.setEnabled(
-            monitoring and bool(self._history) and (rng is None or playing))
-        self._retrain_btn.setEnabled(
-            monitoring and self._training.state != TRAINING_RUNNING)
-
         frozen = self._live_display.frozen
-        self._paused_label.setVisible(frozen or rng is not None)
+        flow_text = self._flow_button_text()
+        self._missed_ad_btn.setText(flow_text)
+        if rng is None and not self._can_start_missed_ad():
+            self._missed_ad_btn.setEnabled(False)
+            self._missed_ad_btn.setToolTip(
+                ALREADY_MUTED_TOOLTIP if monitoring and self._pipeline.fsm.muted
+                else FLOW_BUTTON_TOOLTIPS[flow_text])
+        else:
+            self._missed_ad_btn.setEnabled(monitoring)
+            self._missed_ad_btn.setToolTip(FLOW_BUTTON_TOOLTIPS[flow_text])
+        self._wrong_mute_btn.setVisible(rng is None)
+        self._wrong_mute_btn.setEnabled(
+            monitoring and self._fixable_mute_episode() is not None)
+        fsm = self._pipeline.fsm if monitoring else None
+        overriding = fsm is not None and fsm.override
+        # A missed ad's own mute is an override too; its notice and Cancel cover it.
+        self._cancel_override_btn.setVisible(
+            overriding and not fsm.override_is_muted and rng is None)
+        self._escape_btn.setVisible(rng is not None or frozen)
+        self._escape_btn.setText(CANCEL_BUTTON_TEXT if rng is not None else RESUME_BUTTON_TEXT)
+        self._retrain_btn.setEnabled(
+            monitoring and rng is None and self._training.state != TRAINING_RUNNING)
+
+        self._paused_label.setVisible(frozen or rng is not None or overriding)
         if rng is not None:
             self._paused_label.setText(self._missed_ad_notice())
+        elif overriding:
+            self._paused_label.setText(self._override_notice())
         elif frozen:
-            n_new = self._live_display.new_since_freeze(self._history)
-            self._paused_label.setText(
-                f"Display paused \u00b7 {_plural(n_new, 'new frame')} \u00b7 Esc to resume")
+            self._paused_label.setText(HELD_GRID_TEXT)
+        self._live_strip.show_frames(
+            self._live_display.new_frames(self._history) if frozen else None)
+
+    def _override_notice(self) -> str:
+        """Why Hush is in OVERRIDE, and how long it lasts (an ad prediction restarts the count)."""
+        fsm = self._pipeline.fsm
+        if fsm.override_is_muted:
+            return MUTE_OVERRIDE_TEXT
+        text = WRONG_MUTE_OVERRIDE_TEXT if fsm.hold is not None else UNMUTE_OVERRIDE_TEXT
+        return text.format(seconds=round(fsm.override_frames_remaining() * self.args.interval))
 
     def _missed_ad_notice(self) -> str:
-        n_frames = _plural(len(self._missed_ad.frames(self._history)), "frame")
         if self._missed_ad_playing():
-            return f"Missed ad \u00b7 {n_frames} \u00b7 M when it's over \u00b7 Esc to cancel"
-        return (f"Missed ad \u00b7 {n_frames} \u00b7 click to move an edge"
-                f" \u00b7 A to mark \u00b7 Esc to cancel")
+            return MISSED_AD_PLAYING_TEXT
+        n_frames = _plural(len(self._missed_ad.frames(self._history)), "frame")
+        return MISSED_AD_OVER_TEXT.format(n_frames=n_frames)
+
+    def _flow_button_text(self) -> str:
+        if self._missed_ad is None:
+            return MISSED_AD_BUTTON_TEXT
+        return AD_OVER_BUTTON_TEXT if self._missed_ad_playing() else MARK_AS_AD_BUTTON_TEXT
+
+    def _on_flow_button(self):
+        """The bar's first button: Missed ad, then Ad over, then Mark as ad."""
+        if self._flow_button_text() == MARK_AS_AD_BUTTON_TEXT:
+            self._run_correction(self._mark_missed_ad)
+        else:
+            self._on_missed_ad_key()
 
     def _on_missed_ad_key(self):
         """M / the Missed ad button: start a range, or end the one that's playing."""
@@ -1847,7 +2059,8 @@ class HushApp(QMainWindow):
             status_text=status_text,
             history=self._history,
             last_correction=self._last_correction,
-            can_fix_mute=self._uncorrected_mute_episode() is not None,
+            can_fix_mute=self._fixable_mute_episode() is not None,
+            can_start_missed_ad=self._can_start_missed_ad(),
             missed_ad=self._missed_ad,
             interval_s=self.args.interval,
             training=self._training,
@@ -1893,28 +2106,60 @@ class HushApp(QMainWindow):
         self._update_status()
         return True
 
-    def _uncorrected_mute_episode(self) -> Optional[list[FrameResult]]:
-        """The last mute episode, unless the phone has already corrected it."""
+    def _fixable_mute_episode(self) -> Optional[list[FrameResult]]:
+        """The mute Wrong mute would fix: the last one, uncorrected, and still current.
+
+        Current means Hush is still muted, or unmuted on its own less than
+        WRONG_MUTE_GRACE_S ago. Wrong mute's job is to bring the sound back
+        and label the mute in one go; once the sound is back, selecting the
+        frames and pressing C does the labeling just as well.
+        """
         episode = last_mute_episode(self._history)
         if episode is None or _mute_frame_id(episode) == self._corrected_mute_id:
+            return None
+        frames_after = next(i for i, f in enumerate(reversed(self._history)) if f is episode[-1])
+        # The first frame after the episode is the one that unmuted.
+        if frames_after and (frames_after - 1) * self.args.interval >= WRONG_MUTE_GRACE_S:
             return None
         return episode
 
     def _fix_wrong_mute(self):
-        episode = self._uncorrected_mute_episode()
+        episode = self._fixable_mute_episode()
         if episode is None:
             logger.info("Wrong mute: no uncorrected mute episode in history")
             return
         if self._pipeline.fsm.muted:
-            # Same path as a manual unmute in the browser: the FSM enters its
-            # override and won't re-mute until it sees a run of content.
             self._server.unmute()
-            self._pending_user_unmuted = True
+        # Even if Hush has unmuted on its own since: it misread the screen,
+        # so it stays wary until the content is steady.
+        content_run = frames_for_seconds(WRONG_MUTE_HOLD_S, self.args.interval)
+        self._pipeline.fsm.hold_unmuted(content_run)
+        logger.info("Wrong mute: override until %d content frames in a row (%d s)",
+                    content_run, WRONG_MUTE_HOLD_S)
         self._last_correction = self._pipeline.relabel_frames(episode, "content")
         self._corrected_mute_id = _mute_frame_id(episode)
         logger.info(
             "Wrong mute: marked %d frames as content (%s to %s)",
             len(episode), episode[0].captured_at, episode[-1].captured_at,
+        )
+
+    def _cancel_override(self):
+        """Cancel override: end an unmuted override now, whatever started it."""
+        fsm = self._pipeline.fsm
+        hold = fsm.hold
+        fsm.cancel_override()
+        if hold is not None:
+            self._log_hold_end(hold)
+        else:
+            logger.info("Override cancelled by the user")
+
+    def _log_hold_end(self, hold: HoldStats):
+        """Evidence for tuning WRONG_MUTE_HOLD_S: how long holds last, and what they rode out."""
+        logger.info(
+            "Wrong-mute override ended by %s after %d frames (%.0f s): longest content run %d "
+            "of %d needed, longest ad run ignored %d",
+            hold.ended_by, hold.frames, hold.frames * self.args.interval,
+            hold.longest_content_run, hold.content_run, hold.longest_ad_run,
         )
 
     def _undo_correction(self):
@@ -1935,16 +2180,25 @@ class HushApp(QMainWindow):
 
     # ── Missed ad ─────────────────────────────────────────────────────────────
 
+    def _can_start_missed_ad(self) -> bool:
+        """A missed ad needs frames to bracket, and an ad Hush hasn't already muted.
+
+        While Hush has muted, the ad wasn't missed; an ad it caught late is
+        fixed by selecting the early frames and pressing A instead.
+        """
+        return (self._missed_ad is None and self._pipeline is not None
+                and bool(self._history) and not self._pipeline.fsm.muted)
+
     def _start_missed_ad(self):
-        if self._missed_ad is not None or not self._history:
+        if not self._can_start_missed_ad():
+            logger.info("Missed ad: not started (one is open, no frames, or Hush has muted)")
             return
         self._missed_ad = MissedAdRange(self._history, self.args.interval)
-        self._missed_ad_muted = not self._pipeline.fsm.muted
-        if self._missed_ad_muted:
-            # Same path as a manual mute in the browser: the FSM holds the
-            # mute until it's manually unmuted.
-            self._server.mute()
-            self._pending_user_muted = True
+        # Same path as a manual mute in the browser: the FSM holds the mute
+        # until it's manually unmuted.
+        self._missed_ad_muted = True
+        self._server.mute()
+        self._pending_user_muted = True
         start, end = self._missed_ad.bounds(self._history)
         logger.info("Missed ad: range opened, start guessed by %s, %d frames back",
                     self._missed_ad.guess_method, end - start)

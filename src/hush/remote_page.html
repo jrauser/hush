@@ -290,6 +290,7 @@ function render(state) {
   status.textContent = state.status_text;
   el("pause-btn").textContent = state.status === "PAUSED" ? "Resume" : "Pause";
   el("fix-mute").disabled = !state.can_fix_mute;
+  el("missed-btn").disabled = !state.can_start_missed_ad;
   renderBracket(state.missed_ad);
   renderTraining(state.training);
   // A dismissed action stays hidden until a different one comes along.

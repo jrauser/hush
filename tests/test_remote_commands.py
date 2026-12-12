@@ -19,21 +19,24 @@ from hush.remote_server import (
     CMD_MISSED_AD_START, CMD_RELABEL, CMD_RETRAIN, CMD_UNDO, CMD_WRONG_MUTE,
     TRAINING_DONE, TRAINING_FAILED, TRAINING_RUNNING, RemoteTraining,
 )
-from hush.v2app import MODE_BULK, MODE_LIVE, HushApp
+from hush.corrections import frames_for_seconds
+from hush.v2app import MODE_BULK, MODE_LIVE, WRONG_MUTE_HOLD_S, HushApp
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes
 
 AD = [0.95, 0.03, 0.02]
 CONTENT = [0.03, 0.95, 0.02]
+HOLD_FRAMES = frames_for_seconds(WRONG_MUTE_HOLD_S, 2.0)  # FakeApp's interval
 
 
 class FakeApp:
     """Borrows HushApp's handlers; everything else is a stub."""
     _on_remote_command = HushApp._on_remote_command
     _run_correction = HushApp._run_correction
-    _uncorrected_mute_episode = HushApp._uncorrected_mute_episode
+    _fixable_mute_episode = HushApp._fixable_mute_episode
     _fix_wrong_mute = HushApp._fix_wrong_mute
     _undo_correction = HushApp._undo_correction
     _relabel_frame_by_id = HushApp._relabel_frame_by_id
+    _can_start_missed_ad = HushApp._can_start_missed_ad
     _start_missed_ad = HushApp._start_missed_ad
     _end_missed_ad = HushApp._end_missed_ad
     _nudge_missed_ad = HushApp._nudge_missed_ad
@@ -96,7 +99,8 @@ class TestWrongMute:
         app._on_remote_command(CMD_WRONG_MUTE, {})
 
         app._server.unmute.assert_called_once()
-        assert app._pending_user_unmuted
+        assert not app._pipeline.fsm.muted
+        assert app._pipeline.fsm.hold is not None
         assert [f.relabeled for f in frames] == [False, False, True, True, True]
         assert all(f.user_label == "content" for f in frames[2:])
         assert app._pipeline.store.get_by_filename(frames[2].path)["label"] == "content"
@@ -108,9 +112,26 @@ class TestWrongMute:
         app._on_remote_command(CMD_WRONG_MUTE, {})
 
         app._server.unmute.assert_not_called()
-        assert not app._pending_user_unmuted
+        assert app._pipeline.fsm.hold is not None  # still wary: it misread the screen
         # The ad streak plus the frames while muted; not the unmute frame or later.
         assert [f.relabeled for f in frames] == [True, True, True, True, False, False]
+
+    def test_available_shortly_after_hush_unmutes(self, app):
+        app.feed(AD, AD, CONTENT, CONTENT, CONTENT)  # Hush unmutes on the last one
+        assert not app._pipeline.fsm.muted
+        app.feed(CONTENT, CONTENT)  # 4 s after the unmute, with 2 s frames
+        assert app._fixable_mute_episode() is not None
+
+    def test_not_available_once_the_moment_has_passed(self, app):
+        app.feed(AD, AD, CONTENT, CONTENT, CONTENT, CONTENT, CONTENT, CONTENT)  # 6 s after
+        assert app._fixable_mute_episode() is None
+        app._on_remote_command(CMD_WRONG_MUTE, {})
+        assert app._last_correction is None
+        assert app._pipeline.fsm.hold is None
+
+    def test_available_however_long_hush_stays_muted(self, app):
+        app.feed(*[AD] * 40)
+        assert app._fixable_mute_episode() is not None
 
     def test_second_press_is_noop(self, app):
         app.feed(AD, AD)
@@ -131,10 +152,23 @@ class TestWrongMute:
     def test_new_mute_after_correction_can_be_fixed(self, app):
         app.feed(AD, AD)
         app._on_remote_command(CMD_WRONG_MUTE, {})
-        app._pending_user_unmuted = False
-        # The FSM sits in override until a content run, then a new ad mutes.
-        app.feed(CONTENT, CONTENT, CONTENT, AD, AD)
-        assert app._uncorrected_mute_episode() is not None
+        # The FSM holds until a long content run, then a new ad mutes.
+        app.feed(*[CONTENT] * HOLD_FRAMES, AD, AD)
+        assert app._fixable_mute_episode() is not None
+
+    def test_holds_through_a_flapping_bio(self, app):
+        app.feed(AD, AD)
+        app._on_remote_command(CMD_WRONG_MUTE, {})
+        for _ in range(5):  # short content runs, then ad again: a bio
+            app.feed(CONTENT, CONTENT, CONTENT, AD, AD, AD)
+        assert not app._pipeline.fsm.muted
+        app._server.mute.assert_not_called()
+
+    def test_hold_length_follows_the_interval(self, app):
+        app.args.interval = 1.0
+        app.feed(AD, AD)
+        app._on_remote_command(CMD_WRONG_MUTE, {})
+        assert app._pipeline.fsm.hold.content_run == WRONG_MUTE_HOLD_S
 
 
 class TestUndo:
@@ -147,7 +181,7 @@ class TestUndo:
         assert not any(f.relabeled for f in frames)
         assert app._last_correction is None
         # The episode can be corrected again.
-        assert app._uncorrected_mute_episode() is not None
+        assert app._fixable_mute_episode() is not None
 
     def test_undo_with_nothing_to_undo(self, app):
         app.feed(CONTENT)
@@ -245,12 +279,11 @@ class TestMissedAd:
         assert app._missed_ad is None
         assert not any(f.relabeled for f in frames)
 
-    def test_start_while_already_muted_doesnt_touch_audio(self, app):
-        app.feed(AD, AD)  # Hush muted on its own
+    def test_start_is_refused_while_hush_has_muted(self, app):
+        app.feed(AD, AD)  # Hush muted on its own: the ad wasn't missed
         app._on_remote_command(CMD_MISSED_AD_START, {})
-        app._on_remote_command(CMD_MISSED_AD_CANCEL, {})
+        assert app._missed_ad is None
         app._server.mute.assert_not_called()
-        app._server.unmute.assert_not_called()
 
 
 @pytest.fixture

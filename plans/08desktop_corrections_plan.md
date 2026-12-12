@@ -1,6 +1,6 @@
 # Desktop Corrections — Plan
 
-**Status:** IN PROGRESS. Phases 1–3 built and verified in the sandbox (Phase 1 also on a live stream); awaiting a live-stream check of Phases 2–3 before merging to `main`.
+**Status:** IN PROGRESS. Phases 1–3 built and verified in the sandbox (Phase 1 also on a live stream); Phase 4 (instructions, a live strip, a bar that changes with each step) built; Phase 5 (a longer hold after Wrong mute) built. Then a live-stream check before merging to `main`.
 
 ---
 
@@ -176,6 +176,84 @@ The missed-ad range is shared with the phone, so it stays the single source of t
 - **The notice** says "Missed ad · N frames · M when it's over · Esc to cancel" while the ad plays, and "… click to move an edge · A to mark · Esc to cancel" after Ad over.
 - **Labeling releases the selection** in Monitor mode, and so does a missed ad ending (marked or cancelled, on either device). C/N/X during a missed ad relabel the selection, then cancel the range.
 - `_missed_ad_playing()` is again just "the range is open": nothing but Ad over can pin the end now.
+
+## Phase 4 — Instructions and a live strip
+
+After a couple of weeks away, a held grid looked as if capture had stopped, and the notices didn't say what to do next.
+
+### Instructions
+
+The notice in the controls bar says what's happening and what to do:
+
+| When | Text |
+|---|---|
+| After M, while the ad plays | Missed ad · collecting the ad's frames |
+| After Ad over | Missed ad · N frames · click a frame to move the first or last frame |
+| Frames selected, no missed ad | Grid held while frames are selected |
+
+(Shortened once the bar's buttons named the actions; see below.)
+
+"Select" is avoided on purpose for the missed ad: the range is one block whose ends you move, not a set of frames you toggle.
+
+### Live strip
+
+While the grid is held, a strip above it shows the frames that have arrived since, so it's obvious capture carries on.
+
+- **A conveyor.** Newest on the left; each new frame pushes the rest right, and the oldest drops off the right end. It holds as many as fit the window width.
+- **Half-size frames** (70 px wide, a quarter of the area) with the prediction color as a thin border and no caption.
+- **A label** on its left: "Still capturing · N new frames", counting every frame since the grid was held, not just those shown. It replaces the old "N new frames" in the notice. Before the first new frame it says "Still capturing · no new frames yet".
+- **Every held grid gets it,** not only missed ads. Not clickable: clicks would raise questions (does it extend the missed ad?) without a need yet.
+- **Its row is always reserved in Monitor mode,** blank while the grid runs. If the strip appeared only when the grid is held, the first click on a frame would push the whole grid down under the pointer, which is the moving target Phase 1 exists to prevent.
+- **Code.** `LiveDisplay.new_frames(history)` returns the frames since the freeze, newest first (`new_since_freeze` becomes its length). A small `LiveStrip` widget in `v2app.py` draws them; the prediction-color rule moves into one function that `FrameThumb` and the strip share.
+
+### A bar that changes with each step
+
+The buttons show what you can do now, instead of the same three buttons in different shades of disabled.
+
+| Step | Left | Right |
+|---|---|---|
+| Normal | Missed ad (M) · Wrong mute (W) | Retrain |
+| Frames selected, no missed ad | Missed ad (M) · Wrong mute (W) · Resume (Esc) | Retrain |
+| Ad playing | Ad over (M) · Cancel (Esc) | Retrain, disabled |
+| After Ad over | Mark as ad (A) · Cancel (Esc) | Retrain, disabled |
+
+- **The first slot steps through the flow**: Missed ad → Ad over → Mark as ad, in place, so the next step is where you just clicked.
+- **Wrong mute is hidden during a missed ad.** It moves to second place so that hiding it shifts nothing you're about to click.
+- **One Esc button**, "Resume (Esc)" or "Cancel (Esc)", does what the Esc key does (`_on_escape`).
+- **Retrain moves to the right end**: it acts on all corrections rather than fixing one. It's disabled, not hidden, during a missed ad, whose frames aren't labeled yet.
+- **The notice gets shorter**, since the buttons name the actions: "Missed ad · collecting the ad's frames", "Missed ad · N frames · click a frame to move the first or last frame", and "Grid held while frames are selected".
+
+- **No missed ad while Hush has muted.** Then the ad wasn't missed; an ad caught late is fixed by labeling its early frames. `HushApp._can_start_missed_ad()` is the one rule: `_start_missed_ad` refuses otherwise (so the M key and the phone follow it), the button is disabled with a tooltip saying why, and the phone gets `can_start_missed_ad` in its state to disable its button. A missed ad already under way isn't affected if the model then mutes. Because a start now always mutes, `_missed_ad_muted` is simply set at start.
+
+This brings back a Mark button removed in the Phase 3 revision. The difference: it now appears only at the step where marking is the thing to do.
+
+### Tests
+
+- `LiveDisplay.new_frames`: empty when not frozen, newest first, all of them past the strip's capacity.
+- The notice text in each state.
+- The strip: hidden contents while the grid runs; shows new frames newest first while held; its count covers frames past its capacity; empties when the grid is released.
+
+## Phase 5 — Stay unmuted after a Wrong mute until the game is back
+
+During athlete bios the prediction flaps between ad and content. After a Wrong mute, Hush used to go back to normal after 3 content frames (6 s), then mute again on the next 2 ad frames, several times in one 2–3 minute bio. Bios are now essentially the only wrong mutes, and they're rarely followed by an ad: the broadcast cuts back to the game or the commentators.
+
+So the two mistakes cost differently right after a Wrong mute. Ending the hold too early means more wrong mutes, which is likely and repeats. Ending it too late means missing an ad right after a bio, which is rare and fixed with Missed ad. That argues for a long hold, ended by sustained content rather than a short count.
+
+- **The rule.** After a Wrong mute, Hush stays unmuted and ignores ad predictions until it has seen `WRONG_MUTE_HOLD_S` = 30 s of content in a row (frames computed from the capture interval, so it means the same at any interval).
+- **It starts even if Hush had already unmuted on its own,** since the user has said it misread the screen.
+- **A manual unmute in the browser is unchanged** (3 content frames). The wariness belongs to the explicit correction.
+- **`MuteFSM.hold_unmuted(content_run)`** sets an unmuted override whose end needs `content_run` content frames, instead of `unmute_delay`. Wrong mute calls it directly rather than going through the manual-unmute flag, which would reset the run to `unmute_delay`.
+- **The bar shows it.** While the override lasts, the notice reads "In OVERRIDE after Wrong mute, normal operation resumes after Ns more of steady content" (an ad prediction restarts the count, which is fine), and a **Cancel override** button ends it at once (`MuteFSM.end_hold`). The UI says "override", the word the header already uses; "hold" stays an internal name.
+- **Every override is shown, not just this one.** Ad over and a missed ad's Cancel unmute through the manual-unmute path, which starts the ordinary override (3 content frames). The bar showed nothing for it, so with ads still predicted the header said OVERRIDE with no explanation and no way out. Now any unmuted override shows its countdown ("In OVERRIDE after an unmute, …") and Cancel override (`MuteFSM.override_frames_remaining`, `cancel_override`); a manual mute in the browser shows "… resumes when you unmute", with no Cancel.
+- **Wrong mute is offered only while it's current:** while Hush is muted, or within `WRONG_MUTE_GRACE_S` = 5 s of Hush unmuting on its own. Its job is to bring the sound back *and* label the mute in one go; once the sound is back, select-then-C labels just as well. Before, it stayed lit for minutes after every correct mute, and since a Wrong mute now starts the 30 s override, a stale press costs more. `_uncorrected_mute_episode` became `_fixable_mute_episode`, used by the bar, the W key and the phone.
+- **Missed ad stays available during an override.** It's the way out when a real ad follows a bio, which is what makes a long override safe. Starting one ends the override (logged).
+- **Logging.** The FSM keeps stats for the hold (frames held, longest content run, longest ad run ignored); when the hold ends, the app logs them. After a few games this says whether 30 s is right.
+- **Considered and dropped:** comparing frames to the footage before the episode (often the flapping starts mid-bio, so that footage is the bio itself), and clustering content frames to recognize "game" footage (more thresholds than it removes).
+
+### Tests
+
+- `MuteFSM.hold_unmuted`: ignores ad runs; a content run shorter than the hold doesn't end it; one that's long enough does; a later manual unmute still uses `unmute_delay`; the stats.
+- Wrong mute while muted and after Hush unmuted both start the hold, with the run from the interval; the end of a hold is logged.
 
 ---
 

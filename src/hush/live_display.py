@@ -48,18 +48,20 @@ class LiveDisplay:
         self._frozen = None
 
     def new_since_freeze(self, history: Sequence[FrameResult]) -> int:
-        """Frames that arrived after the display froze (0 when not frozen)."""
+        """How many frames arrived after the display froze (0 when not frozen)."""
+        return len(self.new_frames(history))
+
+    def new_frames(self, history: Sequence[FrameResult]) -> list[FrameResult]:
+        """Frames that arrived after the display froze, newest first (none when not frozen)."""
         if self._frozen is None:
-            return 0
-        if not self._frozen:
-            return len(history)
-        newest_shown = self._frozen[0]
-        count = 0
+            return []
+        newest_shown = self._frozen[0] if self._frozen else None
+        frames = []
         for frame in reversed(history):
             if frame is newest_shown:
-                return count
-            count += 1
-        return count
+                break
+            frames.append(frame)
+        return frames
 
     def must_thaw_before_evicting(self, frame: FrameResult) -> bool:
         """True if `frame` is on the frozen display; it can't be shown once it's gone."""

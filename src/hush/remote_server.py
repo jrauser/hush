@@ -107,6 +107,7 @@ class RemoteSnapshot:
     frames: tuple[RemoteFrame, ...] = ()   # newest first
     last_action: Optional[RemoteAction] = None
     missed_ad: Optional[RemoteMissedAd] = None
+    can_start_missed_ad: bool = False  # no missed ad open, and Hush hasn't muted
     training: RemoteTraining = RemoteTraining()
     # frame_id -> file path; used to serve thumbnails, never sent to clients.
     thumb_paths: Mapping[str, str] = field(default_factory=dict)
@@ -121,6 +122,7 @@ class RemoteSnapshot:
         can_fix_mute: bool,
         missed_ad: Optional[MissedAdRange] = None,
         interval_s: float = 0.0,
+        can_start_missed_ad: bool = False,
         training: RemoteTraining = RemoteTraining(),
     ) -> "RemoteSnapshot":
         newest_first = list(reversed(history))
@@ -147,6 +149,7 @@ class RemoteSnapshot:
             frames=frames,
             last_action=last_action,
             missed_ad=_remote_missed_ad(missed_ad, history, interval_s),
+            can_start_missed_ad=can_start_missed_ad,
             training=training,
             thumb_paths={r.frame_id: r.path for r in newest_first},
         )
@@ -163,6 +166,7 @@ class RemoteSnapshot:
                 if self.last_action else None
             ),
             "missed_ad": vars(self.missed_ad) if self.missed_ad else None,
+            "can_start_missed_ad": self.can_start_missed_ad,
             "training": vars(self.training),
         }
 

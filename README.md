@@ -96,24 +96,38 @@ unmuting automatically.
 - Orange border = uncertain — the model isn't confident
 - Click any thumbnail and press `A/C/N/X` to correct a mistake; corrected
   frames are saved for the next retraining run. Shift-click selects a range.
+  Selected frames get a blue ring and a blue check, and keep their
+  prediction color.
 - While anything is selected, the grid holds still so frames don't move out
-  from under you. Monitoring and muting carry on, and a bar shows how many
-  new frames have arrived. Press `Esc` to clear the selection and catch up.
+  from under you. Monitoring and muting carry on: a strip of small frames
+  above the grid shows the new ones as they arrive, and how many there are.
+  Press `Esc` (or **Resume**) to clear the selection and catch up.
 - Labeling releases the selection and the grid catches up. `Ctrl+Z` undoes
   the last correction.
-- The bar under the header has the same corrections as the phone remote:
-  **Wrong mute** (`W`) unmutes and marks the frames behind the last mute as
-  content; **Missed ad** (`M`) mutes now, and becomes **Ad over** (`M`) while
-  the ad plays; **Retrain** trains a new model with your corrections and
-  switches to it. The status bar shows the last correction, training
-  progress, and the active model's AUC.
+- The bar under the header has the same corrections as the phone remote, and
+  its buttons change to show what you can do next:
+  - **Missed ad** (`M`) mutes now and starts marking an ad Hush missed (see
+    below). It's off while Hush has muted, since then the ad wasn't missed.
+  - **Wrong mute** (`W`) unmutes and marks the frames behind the last mute as
+    content. It's available while Hush is muted and for 5 seconds after Hush
+    unmutes on its own; later, select the frames and press `C` instead. Hush then stays in OVERRIDE, unmuted, until it has seen 30
+    seconds of content in a row, so a segment where the prediction flips back
+    and forth, like an athlete bio, doesn't mute it again and again.
+  - **Retrain**, on the right, trains a new model with your corrections and
+    switches to it.
+
+  Whenever the header says OVERRIDE, the bar says why and how long it lasts.
+  An override after an unmute (Wrong mute, Ad over, or unmuting in the
+  browser) has a **Cancel override** button that goes back to normal at once.
+  The status bar shows the last correction, training progress, and the
+  active model's AUC.
 - **Marking a missed ad:** after `M`, the frames Hush guesses are the ad are
   highlighted, and each new frame joins them while the ad plays. Clicking a
-  frame moves the start there. Press `M` (**Ad over**) when it ends: Hush
+  frame moves the start there. Press **Ad over** (`M`) when it ends: Hush
   unmutes and the grid holds still with the whole ad in view. Click a frame to
-  move the nearer edge of the range to it, then press `A` to label it as ad.
-  `C`/`N`/`X` label the highlighted frames that way instead, and `Esc` cancels
-  and unmutes. The range is shared with the phone, so you can start it on one
+  move the nearer edge of the range to it, then press **Mark as ad** (`A`).
+  `C`/`N`/`X` label the highlighted frames that way instead, and **Cancel**
+  (`Esc`) drops the missed ad and unmutes. The range is shared with the phone, so you can start it on one
   and finish on the other.
 
 ### Phone remote
@@ -124,13 +138,15 @@ starts right away and stays on across launches. The app's status bar shows the
 address to open on your phone, such as `http://your-mac.local:5150`. The phone
 must be on the same Wi-Fi network.
 
-- **Wrong mute**: when Hush muted something it shouldn't have, tap it. Hush
-  unmutes if it's still muted and labels the frames behind that mute as
-  `content`.
+- **Wrong mute**: when Hush muted something it shouldn't have, tap it while
+  it's muted (or within 5 seconds of it unmuting). Hush unmutes and labels the
+  frames behind that mute as `content`. It then stays unmuted until it has seen 30 seconds of content in
+  a row.
 - **Missed ad**: when an ad plays and Hush didn't mute, tap it. Hush mutes
   and opens a range starting where it thinks the ad began. Tap **Ad over**
   when it ends, nudge either edge a frame at a time with ◀ ▶, then
-  **Mark as ad**.
+  **Mark as ad**. It's off while Hush has muted. If Hush muted late, label
+  the early frames by tapping them instead.
 - **Retrain** trains a new model with your corrections and switches to it as
   soon as it's done, without interrupting monitoring. The page shows the new
   model's AUC next to the old one. If it's worse, go back to the old model
@@ -261,6 +277,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-400 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+451 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.
