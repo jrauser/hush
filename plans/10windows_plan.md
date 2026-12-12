@@ -41,6 +41,7 @@ No database schema change; settings keep their keys. `v2app.py` (2,700 lines) lo
   - **Hush:** Settings… (⌘,), as today.
   - **Window:** Monitor (⌘1), Review (⌘2), Models (⌘3).
   - The Models and Settings buttons leave the header.
+- **Models is a window too, not a modal dialog** (from review). It used to block the main window while open. Now it's one non-modal window, refreshed when shown and when the active model changes elsewhere (Retrain, Settings); "Use This Model" leaves it open. **Train Model stays modal**, though: Qt can't make a dialog modal to the Models window alone (blocking a parent also blocks the parent's parent, the main window), and a non-modal Train would need guarding against Train and Retrain running at once. Retrain is already the path that doesn't block.
 - **Training Data mode stays for now,** for capturing only, so the app works at every step; its browsing now lives in Review. Phase 4 removes it.
 - Tests: new `test_review_window.py`, mostly the Training Data tests moved over (filter pruning the selection, relabel, delete, undo, score sort, paging); the menu items open the windows; a relabel in the main window reloads an open Review.
 

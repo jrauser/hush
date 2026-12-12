@@ -8,3 +8,19 @@
 - The tag shows wherever a frame is labeled, so in Training Data (and later Review) every labeled frame has it, as every labeled frame had the ✓ before. If it's noise there, Review can turn it off.
 - Checked with sandbox screenshots: labeled frames show the tag, the selected frame shows its check, and the footers read at a glance.
 - Tests: the tag for labeled and unstored frames, and the footer's font size. 510 tests.
+
+## Phase 2: the Review window and the menus (2026-12-12)
+
+- **`ReviewWindow`** (`src/hush/review_window.py`) took Training Data's browsing: filter, search (Enter runs it; the Go button is gone), Suspicious first, paging, labeling, delete, its own undo stack, zoom. One instance, opened from Window → Review (⌘2) or brought forward if open. It reloads when shown, and when the main window emits `training_data_changed` (after a correction, a live relabel, or a bulk-captured frame), keeping its selection and page. A new active model reaches it through `set_model_path`, which clears its score cache.
+- **`TileInteraction`** in `grid_widgets.py`: the click, shift-click, ⌘-click and drag handling, auto-scroll, and holding off rebuilds while a drag needs its tile, shared by the Monitor grid and Review. `show_selection` restyles tiles in place. Moving it out of `HushApp` was cheaper than copying ~80 lines into the new window.
+- **Menus.** Hush → Settings… (⌘,; macOS moves it into the app menu). Window → Monitor (⌘1), Review (⌘2), Models (⌘3). The Models and Settings buttons left the header.
+- **Training Data mode now only captures.** Its bar keeps the interval and a hint pointing to Review; labeling, delete and paging there are gone (Review does them). Phase 4 removes the mode.
+- **No status tag in Review.** The first screenshot showed "labeled" on every tile, which says nothing where every frame is stored and the caption already shows the label. `FrameThumb(show_status=False)` there; the Monitor grid keeps it.
+- Test changes: the phone tests' `FakeApp` needed a `training_data_changed` stub, more of what Phase 3 removes. The sandbox isolation test now deletes a frame through Review. A fixture artifact: the fake pipeline has its own database, so the Review hookup test shares it explicitly, as the real app does.
+- Tests: `test_review_window.py` (21: browsing, filters, search, pages, missing files, labeling, filter pruning, undo, delete, drag, in-place selection, Suspicious first, model changes, reload keeping the selection, no status tag); `TestReviewHookup` (5: menus, one window, reload after a Monitor relabel, the active model). 530 tests.
+
+### Models as a window (2026-12-12)
+
+- From review: the Models dialog was modal (`exec()`), blocking the main window and Review. It's now one non-modal window: `HushApp._open_model_browser` creates it once and brings it forward; it reloads its list on show and on `set_active_model` (called from `_load_model`, so Retrain and Settings changes show up), keeping the selected row. "Use This Model" no longer closes it.
+- Train Model stays application-modal. A dialog modal to Models alone isn't possible in Qt (window-modal blocks the parent's whole ancestry, which includes the main window), and a non-modal Train would need a guard against running alongside Retrain. Retrain covers training without blocking.
+- Tests: Use This Model keeps the window open and marks the model; a change elsewhere moves the mark and keeps the selection; one window, not modal, main window still enabled. `TestTrainingRuns._record_run` became a static method so the new fixture can use it. 533 tests.

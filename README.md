@@ -12,7 +12,7 @@ Hush has two components that talk to each other over a local WebSocket:
 
 - **Chrome extension** — Captures periodic still frames from a browser tab and sends them to the desktop app. Also receives mute/unmute commands and applies them to the tab's audio.
 - **Desktop app** — Receives frames, stores them, and runs the classifier. Has three modes:
-  - **Training Data** — Captures a large number of training examples. Watch a stream for an hour or two, then page through the captured frames and label them by hand.
+  - **Training Data** — Captures a large number of training examples. Watch a stream for an hour or two, then label the captured frames by hand in the **Review** window.
   - **Train** — Extracts CLIP features from labeled frames and trains a Gradient Boosting classifier with cross-validation.
   - **Monitor** — Runs the trained classifier on incoming frames in real time and sends mute/unmute commands back to the extension. Frames are not stored unless you correct the classifier. After making corrections, retrain to improve accuracy.
 
@@ -63,7 +63,9 @@ Launch the app and navigate to the **Training Data** tab:
 
 ### 4. Label your frames
 
-In the Training Data tab, set the filter dropdown to **Unlabeled** and page through the captured frames, pressing:
+Open **Window → Review** (⌘2). It shows every saved frame and works on its own,
+so you can label while the app keeps capturing or monitoring. Set the filter to
+**Unlabeled** and page through the frames (← →), pressing:
 
 | Key | Label |
 |-----|-------|
@@ -79,7 +81,7 @@ hundred labeled frames across `ad` and `content` before training.
 
 ### 5. Train a model
 
-Open **Train Model** from the menu. Training runs cross-validation and reports
+Open **Window → Models** (⌘3) and click **Train Model**. Training runs cross-validation and reports
 accuracy, F1, and AUC. If the metrics look good (AUC > 0.95 is a reasonable
 bar), proceed. If not, label more frames — especially whatever the confusion
 matrix shows the model is getting wrong.
@@ -156,7 +158,7 @@ must be on the same Wi-Fi network.
 - **Retrain** trains a new model with your corrections and switches to it as
   soon as it's done, without interrupting monitoring. The page shows the new
   model's AUC next to the old one. If it's worse, go back to the old model
-  with **Models** on the laptop.
+  with **Window → Models** on the laptop.
 - **Undo** reverses the last thing you did from the phone.
 - Tap any recent frame to see it full screen and relabel it. It stays put while
   new frames keep arriving behind it.
@@ -167,7 +169,7 @@ it on at home. It's off until you turn it on.
 ### Improving accuracy over time
 
 Hush gets better the more you correct it. After a session, retrain with
-**Train Model** to incorporate any corrections. A few sessions of active
+**Retrain** (or **Train Model** in Window → Models) to incorporate any corrections. A few sessions of active
 correction usually gets the model to the point where it rarely makes mistakes.
 
 ---
@@ -266,7 +268,8 @@ hush/
 │   ├── train_worker.py       Background training thread
 │   ├── model_browser.py      Model browser UI
 │   ├── mute_fsm.py           Mute state machine
-│   ├── grid_widgets.py       Frame tiles and the zoom view
+│   ├── grid_widgets.py       Frame tiles, the zoom view, click and drag handling
+│   ├── review_window.py      The Review window: browse and label saved frames
 │   ├── monitor_bar.py        What the Monitor bar and header show, from named states
 │   ├── label_store.py        SQLite persistence layer
 │   ├── selection.py          Multi-select helpers
@@ -285,6 +288,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-510 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+533 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

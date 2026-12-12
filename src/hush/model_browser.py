@@ -32,7 +32,9 @@ logger = logging.getLogger(__name__)
 class ModelBrowser(QDialog):
     """Window for browsing, inspecting, and managing trained models.
 
-    Emits ``model_selected(str)`` when the user clicks "Use This Model".
+    Not modal: it stays open beside the main window. Emits
+    ``model_selected(str)`` when the user clicks "Use This Model"; the app
+    tells it about model changes made elsewhere through set_active_model().
     """
 
     model_selected = pyqtSignal(str)  # model_path
@@ -128,7 +130,20 @@ class ModelBrowser(QDialog):
 
     # ── Data loading ─────────────────────────────────────────────────────────
 
+    def set_active_model(self, model_path: str):
+        """The active model changed elsewhere (Retrain, Settings): mark it."""
+        self._active_model_path = model_path
+        if self.isVisible():
+            self._load_runs()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._load_runs()  # models may have been trained or deleted meanwhile
+
     def _load_runs(self):
+        """List the models, keeping the one that was selected selected."""
+        row = self._list_widget.currentRow()
+        selected = self._runs[row]['model_path'] if 0 <= row < len(self._runs) else None
         all_runs = self._store.get_training_runs()
         # Only show runs whose model file still exists on disk
         self._runs = [r for r in all_runs if os.path.isfile(r['model_path'])]
@@ -145,6 +160,9 @@ class ModelBrowser(QDialog):
                 text += "  \u2605 active"
 
             self._list_widget.addItem(QListWidgetItem(text))
+        paths = [r['model_path'] for r in self._runs]
+        if selected in paths:
+            self._list_widget.setCurrentRow(paths.index(selected))
 
     # ── Detail view ──────────────────────────────────────────────────────────
 
@@ -264,7 +282,7 @@ class ModelBrowser(QDialog):
         self._store.set_setting('active_model_path', model_path)
         self._active_model_path = model_path
         self.model_selected.emit(model_path)
-        self.accept()
+        self._load_runs()  # the window stays open; show which model is active now
 
     def _on_delete_model(self):
         row = self._list_widget.currentRow()

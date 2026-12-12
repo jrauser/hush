@@ -6,13 +6,13 @@ from the prediction color).
 """
 
 import os
-from typing import Optional
+from typing import Callable, Iterable, Optional
 
 from PyQt6.QtCore import QAbstractAnimation, QPoint, QPropertyAnimation, Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QPixmap, QPixmapCache
 from PyQt6.QtWidgets import (
-    QDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QVBoxLayout,
-    QWidget,
+    QApplication, QDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QScrollArea,
+    QVBoxLayout, QWidget,
 )
 
 from hush.frame_pipeline import FrameResult
@@ -49,6 +49,8 @@ CELL_W = TILE_W + 2 * SELECTION_SPACE + GRID_PADDING
 CELL_H = TILE_H + 2 * SELECTION_SPACE + GRID_PADDING
 GRID_MARGIN = 8
 FADE_S = 0.25  # frames fade into the grid, and out of the strip, over this long
+AUTOSCROLL_MARGIN = 40  # px from a grid's top or bottom where a drag scrolls it
+AUTOSCROLL_STEP = 20    # px per pointer move
 
 # The footer's status tag says what Hush has stored for a frame.
 TAG_LABELED = "labeled"   # you labeled it
@@ -117,9 +119,11 @@ class FrameThumb(QFrame):
     released = pyqtSignal()
 
     def __init__(self, result: FrameResult, idx: int,
-                 selected: bool = False, parent=None):
+                 selected: bool = False, show_status: bool = True, parent=None):
+        """`show_status`: show the status tag. Off where every frame is stored anyway."""
         super().__init__(parent)
         self.result = result
+        self._show_status = show_status
         self.idx = idx
         self.selected = False
         self._badge: Optional[QLabel] = None
@@ -204,7 +208,7 @@ class FrameThumb(QFrame):
         else:
             img_label.setPixmap(pixmap)
         self._img_label, self._pixmap = img_label, pixmap
-        tag = status_tag(result)
+        tag = status_tag(result) if self._show_status else None
         if tag:
             self._add_status_tag(img_label, pixmap, tag)
         return img_label
@@ -262,6 +266,82 @@ class FrameThumb(QFrame):
 
     def mouseReleaseEvent(self, event):
         self.released.emit()
+
+
+class TileInteraction:
+    """Mouse handling shared by every grid of frame tiles.
+
+    Clicks (plain, shift and ⌘) arrive from tiles as presses. A drag arrives as
+    mouse moves sent to the pressed tile, which Qt keeps sending to it wherever
+    the pointer goes; this maps them to the tile under the pointer and scrolls
+    near the grid's edges. While the button is down the owner mustn't rebuild
+    its tiles, since that would delete the tile receiving the drag: may_rebuild()
+    says so and asks for the rebuild again on release.
+    """
+
+    def __init__(self, scroll_area: QScrollArea, on_press: Callable[[int, bool, bool], None],
+                 on_drag: Callable[[int], None], rebuild: Callable[[], None]):
+        self._scroll_area = scroll_area
+        self._on_press = on_press    # (tile index, shift held, ⌘ held)
+        self._on_drag = on_drag      # (index of the tile under the pointer)
+        self._rebuild = rebuild
+        self.pointer_down = False
+        self.rebuild_pending = False
+
+    def attach(self, tile: "FrameThumb"):
+        tile.pressed.connect(self.pressed)
+        tile.dragged.connect(self.dragged)
+        tile.released.connect(self.released)
+
+    def pressed(self, idx: int, shift: bool, toggle: bool):
+        self.pointer_down = True
+        self._on_press(idx, shift, toggle)
+
+    def dragged(self, global_pos: QPoint):
+        self._autoscroll(global_pos)
+        tile = self.tile_at(global_pos)
+        if tile is not None:
+            self._on_drag(tile.idx)
+
+    def released(self):
+        self.pointer_down = False
+        if self.rebuild_pending:
+            self._rebuild()
+
+    def may_rebuild(self) -> bool:
+        """False while a drag needs the tiles; then the rebuild happens on release."""
+        if self.pointer_down and not self.left_button_down():
+            self.pointer_down = False  # a release we never saw, e.g. after switching apps
+        self.rebuild_pending = self.pointer_down
+        return not self.pointer_down
+
+    @staticmethod
+    def left_button_down() -> bool:
+        return bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+
+    def tile_at(self, global_pos: QPoint) -> Optional["FrameThumb"]:
+        surface = self._scroll_area.widget()
+        widget = surface.childAt(surface.mapFromGlobal(global_pos))
+        while widget is not None and not isinstance(widget, FrameThumb):
+            widget = widget.parentWidget()
+        return widget
+
+    def _autoscroll(self, global_pos: QPoint):
+        """Dragging near the top or bottom of the grid scrolls it."""
+        viewport = self._scroll_area.viewport()
+        y = viewport.mapFromGlobal(global_pos).y()
+        bar = self._scroll_area.verticalScrollBar()
+        if y < AUTOSCROLL_MARGIN:
+            bar.setValue(bar.value() - AUTOSCROLL_STEP)
+        elif y > viewport.height() - AUTOSCROLL_MARGIN:
+            bar.setValue(bar.value() + AUTOSCROLL_STEP)
+
+
+def show_selection(tiles: Iterable[QWidget], is_selected: Callable[[FrameResult], bool]):
+    """Restyle tiles in place for the current selection (no rebuild, so a drag survives)."""
+    for tile in tiles:
+        if isinstance(tile, FrameThumb):
+            tile.set_selected(is_selected(tile.result))
 
 
 class PlaceholderThumb(QFrame):

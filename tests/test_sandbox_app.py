@@ -23,7 +23,7 @@ from PyQt6.QtCore import Qt  # noqa: E402
 from hush.sandbox import MUTED_TEXT, SOUND_ON_TEXT, SandboxPathError, SyntheticSource  # noqa: E402
 from hush.remote_server import CMD_WRONG_MUTE  # noqa: E402
 from hush.settings_dialog import KEY_ACTIVE_MODEL, KEY_SCREENSHOT_DIR  # noqa: E402
-from hush.v2app import MODE_BULK, MODE_LIVE, HushApp, enter_sandbox  # noqa: E402
+from hush.v2app import MODE_LIVE, HushApp, enter_sandbox  # noqa: E402
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes  # noqa: E402
 
 
@@ -243,16 +243,17 @@ def test_a_sandbox_session_leaves_the_real_data_untouched(make_sandbox_app, prod
     app._relabel_selected("ad")
     assert os.listdir(sandbox_shots)  # the session really wrote frames
 
-    # Training Data: delete a frame.
-    app._mode = MODE_BULK
-    app._reload_bulk_data()
-    app._on_thumb_clicked(0, False)
-    doomed = list(app._sel.selected)
+    # Review: delete a frame.
+    app._open_review()
+    review = app._review
+    review.reload()
+    review._on_press(0, False, False)
+    doomed = list(review._sel.selected)
     assert doomed and all(p.startswith(app.args.sandbox_dir) for p in doomed)
-    app._delete_selected()
+    review._delete_selected()
+    review.close()
 
     # Retrain, with training stubbed to write a model where it's told.
-    app._mode = MODE_LIVE
     with patch("hush.v2app.TrainWorker") as worker_cls:
         app._retrain()
     model_out = worker_cls.call_args.kwargs["model_out"]

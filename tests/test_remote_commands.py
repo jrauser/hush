@@ -77,6 +77,7 @@ class FakeApp:
         self._select_missed_ad = MagicMock()  # no desktop grid here
         self._sel = MagicMock()
         self._sync_live_display = MagicMock()
+        self.training_data_changed = MagicMock()
         self._live_display = LiveDisplay(LIVE_DISPLAY_SIZE)
         self._update_status = MagicMock()
         self._toggle_pause_live = MagicMock()

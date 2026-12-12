@@ -31,7 +31,8 @@ class TestSettings:
 
 
 class TestTrainingRuns:
-    def _record_run(self, store, model_path="models/test.joblib",
+    @staticmethod
+    def _record_run(store, model_path="models/test.joblib",
                     run_at_suffix="00", auc=0.95):
         """Helper to record a training run with minimal boilerplate."""
         store.record_training_run(
@@ -217,3 +218,52 @@ class TestModelBrowserDataFlow:
         runs = store.get_training_runs()
         assert len(runs) == 1
         assert not os.path.isfile(runs[0]['model_path'])
+
+
+# ── The Models window is not modal (10 Phase 2) ───────────────────────────────
+
+@pytest.fixture
+def browser(tmp_path):
+    from PyQt6.QtWidgets import QApplication
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    QApplication.instance() or QApplication([])
+    from hush.label_store import LabelStore
+    from hush.model_browser import ModelBrowser
+    db = str(tmp_path / "hush.db")
+    store = LabelStore(db)
+    paths = []
+    for name in ("a", "b"):
+        path = tmp_path / f"{name}.joblib"
+        path.write_bytes(b"model")
+        paths.append(str(path))
+        TestTrainingRuns._record_run(store, model_path=str(path))
+    window = ModelBrowser(db, str(tmp_path), active_model_path=paths[0])
+    window.show()
+    yield window, paths
+    window.close()
+
+
+def _texts(window):
+    return [window._list_widget.item(i).text() for i in range(window._list_widget.count())]
+
+
+class TestModelsWindow:
+    def test_use_this_model_keeps_the_window_open(self, browser):
+        window, paths = browser
+        chosen = []
+        window.model_selected.connect(chosen.append)
+        row = next(i for i, r in enumerate(window._runs) if r['model_path'] == paths[1])
+        window._list_widget.setCurrentRow(row)
+        window._on_use_model()
+        assert chosen == [paths[1]]
+        assert window.isVisible()
+        assert "active" in _texts(window)[row]
+
+    def test_a_change_elsewhere_moves_the_active_mark_and_keeps_the_selection(self, browser):
+        window, paths = browser
+        window._list_widget.setCurrentRow(1)
+        window.set_active_model(paths[1])
+        active_rows = [i for i, t in enumerate(_texts(window)) if "active" in t]
+        assert [window._runs[i]['model_path'] for i in active_rows] == [paths[1]]
+        assert window._list_widget.currentRow() == 1
+

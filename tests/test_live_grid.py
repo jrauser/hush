@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QPoint, Qt  # noqa: E402
 from PyQt6.QtGui import QKeyEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QFrame, QLabel  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QMenu  # noqa: E402
 
 from hush.server import FrameData  # noqa: E402
 from hush.grid_widgets import SELECTION_COLOR, TAG_LABELED, FrameThumb  # noqa: E402
@@ -141,44 +141,6 @@ class TestMonitorRelabel:
 
         assert not frame.relabeled
         assert app._last_correction is None
-
-
-def _add_saved_frames(app, tmp_path, n):
-    """Unlabeled frames on disk and in the DB (Training Data drops rows without files)."""
-    for i in range(n):
-        path = tmp_path / f"f{i}.jpg"
-        path.write_bytes(make_jpeg_bytes())
-        app._store.add_screenshot(str(path), f"2026-01-01T00:00:0{i}")
-
-
-class TestTrainingDataSelection:
-    def test_relabel_drops_frames_the_filter_hides(self, make_app, tmp_path):
-        app = make_app()
-        app._mode = MODE_BULK
-        _add_saved_frames(app, tmp_path, 3)
-        app._filter_combo.setCurrentText("Unlabeled")
-        app._reload_bulk_data()
-        app._on_thumb_clicked(0)
-        app._on_thumb_clicked(1, toggle=True)
-        assert app._sel.count() == 2
-
-        app._relabel_selected("ad")
-
-        assert app._sel.count() == 0  # both relabeled frames left the view
-        assert len(app._visible_keys()) == 1
-
-    def test_relabel_keeps_frames_still_shown(self, make_app, tmp_path):
-        app = make_app()
-        app._mode = MODE_BULK
-        _add_saved_frames(app, tmp_path, 3)
-        app._filter_combo.setCurrentText("All")
-        app._reload_bulk_data()
-        app._on_thumb_clicked(0, False)
-        assert app._sel.count() == 1
-
-        app._relabel_selected("ad")
-
-        assert app._sel.count() == 1
 
 
 # ── Monitor controls bar (08 Phase 2) ─────────────────────────────────────────
@@ -868,7 +830,7 @@ class TestDragSelect:
         app = self._app(make_app)
         thumbs = self._thumbs(app)
         app._on_thumb_clicked(2)
-        app._on_thumb_dragged(_centre(thumbs[6]))
+        app._tiles.dragged(_centre(thumbs[6]))
         keys = app._visible_keys()
         assert app._sel.selected == set(keys[2:7])
 
@@ -877,7 +839,7 @@ class TestDragSelect:
         thumbs = self._thumbs(app)
         pressed = thumbs[2]
         app._on_thumb_clicked(2)
-        app._on_thumb_dragged(_centre(thumbs[5]))
+        app._tiles.dragged(_centre(thumbs[5]))
         assert pressed in app._grid_children  # updated in place, not rebuilt
         assert pressed.selected and thumbs[5].selected and not thumbs[7].selected
 
@@ -885,7 +847,7 @@ class TestDragSelect:
         app = self._app(make_app)
         app._on_thumb_clicked(2)
         before = set(app._sel.selected)
-        app._on_thumb_dragged(app._grid_surface.mapToGlobal(QPoint(1, 1)))
+        app._tiles.dragged(app._grid_surface.mapToGlobal(QPoint(1, 1)))
         assert app._sel.selected == before
 
     def test_dragging_near_the_bottom_scrolls(self, make_app):
@@ -896,7 +858,7 @@ class TestDragSelect:
         assert bar.maximum() > 0
         app._on_thumb_clicked(0)
         viewport = app._scroll_area.viewport()
-        app._on_thumb_dragged(viewport.mapToGlobal(QPoint(10, viewport.height() - 5)))
+        app._tiles.dragged(viewport.mapToGlobal(QPoint(10, viewport.height() - 5)))
         assert bar.value() > 0
 
     def test_dragging_a_missed_ad_sets_its_frames(self, make_app):
@@ -905,7 +867,7 @@ class TestDragSelect:
         index_of = {f.frame_id: i for i, f in enumerate(app._visible_items())}
         thumbs = {w.result.frame_id: w for w in app._grid_children if isinstance(w, FrameThumb)}
         app._on_thumb_clicked(index_of[app._history[end].frame_id])
-        app._on_thumb_dragged(_centre(thumbs[app._history[start + 2].frame_id]))
+        app._tiles.dragged(_centre(thumbs[app._history[start + 2].frame_id]))
         assert app._missed_ad.bounds(app._history) == (start + 2, end)
         assert app._sel.selected == _range_ids(app)
 
@@ -920,17 +882,17 @@ class TestDragSurvivesNewFrames:
         _feed(app, 12)
         QApplication.processEvents()
         # Events sent in a test don't update Qt's record of the mouse buttons.
-        monkeypatch.setattr(app, "_left_button_down", lambda: True)
+        monkeypatch.setattr(app._tiles, "left_button_down", lambda: True)
         thumbs = sorted((w for w in app._grid_children if isinstance(w, FrameThumb)),
                         key=lambda w: w.idx)
-        app._on_thumb_pressed(2, False, False)
+        app._tiles.pressed(2, False, False)
         return app, thumbs
 
     def test_a_frame_arriving_mid_drag_keeps_the_pressed_tile(self, make_app, monkeypatch):
         app, thumbs = self._pressed(make_app, monkeypatch)
         _feed(app, 1)
         assert thumbs[2] in app._grid_children
-        app._on_thumb_dragged(_centre(thumbs[6]))
+        app._tiles.dragged(_centre(thumbs[6]))
         assert app._sel.selected == set(app._visible_keys()[2:7])
 
     def test_monitoring_and_the_strip_carry_on(self, make_app, monkeypatch):
@@ -942,16 +904,16 @@ class TestDragSurvivesNewFrames:
     def test_release_catches_the_grid_up(self, make_app, monkeypatch):
         app, thumbs = self._pressed(make_app, monkeypatch)
         _feed(app, 1)
-        app._on_thumb_released()
+        app._tiles.released()
         assert thumbs[2] not in app._grid_children  # rebuilt once, now
-        assert not app._render_pending
+        assert not app._tiles.rebuild_pending
 
     def test_a_missed_release_does_not_stall_the_grid(self, make_app, monkeypatch):
         app, thumbs = self._pressed(make_app, monkeypatch)
-        monkeypatch.setattr(app, "_left_button_down", lambda: False)  # e.g. switched apps
+        monkeypatch.setattr(app._tiles, "left_button_down", lambda: False)  # e.g. switched apps
         _feed(app, 1)
         assert thumbs[2] not in app._grid_children
-        assert not app._pointer_down
+        assert not app._tiles.pointer_down
 
 
 class TestFooter:
@@ -976,4 +938,52 @@ class TestFooter:
     def test_the_footer_text_is_readable(self, make_app):
         thumb = self._thumb(make_app)
         assert thumb.findChild(QLabel, "caption_text").font().pointSize() >= 12
+
+
+# ── Menus and the Review window (10 Phase 2) ───────────────────────────────────
+
+class TestReviewHookup:
+    def test_window_menu_opens_review_and_models(self, make_app):
+        app = make_app()
+        window = next(m for m in app.menuBar().findChildren(QMenu) if m.title() == "Window")
+        texts = [a.text() for a in window.actions()]
+        assert texts == ["Monitor", "Review", "Models"]
+        next(a for a in window.actions() if a.text() == "Review").trigger()
+        assert app._review is not None and app._review.isVisible()
+
+    def test_settings_are_in_the_hush_menu(self, make_app):
+        app = make_app()
+        hush = next(m for m in app.menuBar().findChildren(QMenu) if m.title() == "Hush")
+        assert [a.text() for a in hush.actions()] == ["Settings\u2026"]
+
+    def test_opening_review_twice_reuses_the_window(self, make_app):
+        app = make_app()
+        app._open_review()
+        first = app._review
+        app._open_review()
+        assert app._review is first
+
+    def test_a_relabel_in_monitor_reloads_an_open_review(self, make_app):
+        app = make_app()
+        app._pipeline.store = app._store  # one database, as in the real app
+        app._open_review()
+        _feed(app, 2)
+        app._on_thumb_clicked(0)
+        _press(app, Qt.Key.Key_C, "c")
+        assert len(app._review._visible_keys()) == 1  # the frame just saved by labeling it
+
+    def test_review_learns_the_active_model(self, make_app):
+        app = make_app()
+        app._model_path = "models/m.joblib"
+        app._open_review()
+        assert app._review._model_path == "models/m.joblib"
+
+    def test_models_is_one_window_and_not_modal(self, make_app):
+        app = make_app()
+        app._open_model_browser()
+        first = app._models
+        app._open_model_browser()
+        assert app._models is first
+        assert first.isVisible() and not first.isModal()
+        assert app.isEnabled()
 

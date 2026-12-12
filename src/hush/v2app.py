@@ -33,7 +33,6 @@ from PyQt6.QtWidgets import (
     QStatusBar,
     QVBoxLayout,
     QWidget,
-    QComboBox,
     QLineEdit,
     QSpinBox,
 )
@@ -42,10 +41,11 @@ from hush.app_icon import app_icon
 from hush.corrections import MissedAdRange, frames_for_seconds, last_mute_episode
 from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult, load_model
 from hush.grid_widgets import (
-    CELL_H, CELL_W, FADE_S, GRID_MARGIN, THUMB_SIZE, FrameThumb, PlaceholderThumb, ZoomWindow,
-    fade, prediction_color, thumbnail,
+    CELL_H, CELL_W, FADE_S, GRID_MARGIN, THUMB_SIZE, FrameThumb, PlaceholderThumb,
+    TileInteraction, ZoomWindow, fade, prediction_color, show_selection, thumbnail,
 )
 from hush.label_store import LabelStore, read_setting
+from hush.review_window import ReviewWindow
 from hush.live_display import LiveDisplay
 from hush.monitor_bar import (
     CANCEL_OVERRIDE_BUTTON_TEXT, MISSED_AD_BUTTON_TEXT, RETRAIN_BUTTON_TEXT,
@@ -66,7 +66,7 @@ from hush.sandbox import (
 )
 from hush.server import HushServer, FrameData
 from hush.model_browser import ModelBrowser
-from hush.train import DEFAULT_MODELS_DIR, default_model_path, score_labeled_frames
+from hush.train import DEFAULT_MODELS_DIR, default_model_path
 from hush.train_worker import TrainWorker
 from hush.settings_dialog import (
     KEY_ACTIVE_MODEL, KEY_BULK_INTERVAL, KEY_LIVE_INTERVAL,
@@ -106,8 +106,6 @@ SLIDE_DURATION_MS = 300
 CATCH_UP_DURATION_MS = 1000
 CATCH_UP_MAX_STEPS = 12
 SELECT_HINT = "Click, shift-click or drag to select, \u2318-click to add or remove"
-AUTOSCROLL_MARGIN = 40  # px from the grid's top or bottom where a drag scrolls it
-AUTOSCROLL_STEP = 20    # px per pointer move
 LEAVING_THUMB_NAME = "leaving"  # a strip tile fading out
 DEFAULT_MONITOR_INTERVAL = 2.0
 DEFAULT_BULK_INTERVAL = 7
@@ -126,15 +124,6 @@ STATUS_STYLES = {
 MODE_LIVE = "live"
 MODE_BULK = "bulk"
 
-FILTER_OPTIONS = ["All", "Unlabeled", "Ad", "Content", "Neither", "Ignore"]
-FILTER_TO_LABEL = {
-    "All": None,
-    "Unlabeled": "unlabeled",
-    "Ad": "ad",
-    "Content": "content",
-    "Neither": "neither",
-    "Ignore": "ignore",
-}
 
 
 # ── Signal bridge (server thread → GUI thread) ───────────────────────────────
@@ -244,6 +233,9 @@ class LiveStrip(QWidget):
 # ── Main Window ───────────────────────────────────────────────────────────────
 
 class HushApp(QMainWindow):
+    # Frames or labels were written to the database (an open Review reloads).
+    training_data_changed = pyqtSignal()
+
     def __init__(self, args):
         super().__init__()
         self.args = args
@@ -270,10 +262,6 @@ class HushApp(QMainWindow):
         # each fade's start time is kept to resume it on the new tile.
         self._fade_started: dict[str, float] = {}
         self._grid_shown_ids: Optional[set[str]] = None  # None: next draw fades nothing
-        # While the mouse is down on a tile, rebuilding the grid would delete
-        # the tile that's receiving the drag, so rebuilds wait for the release.
-        self._pointer_down = False
-        self._render_pending = False
         self._pipeline: Optional[FramePipeline] = None
         self._model_name: str = ""
         self._pending_user_unmuted = False
@@ -291,20 +279,13 @@ class HushApp(QMainWindow):
         self._model_summary = ""  # active model's name and AUC, set on load
 
         # ── Bulk mode state ──────────────────────────────────────────────
-        self._bulk_all_rows: list[dict] = []
-        self._bulk_filtered_rows: list[dict] = []
-        self._bulk_page: int = 0
         self._bulk_capturing: bool = False
         self._bulk_session_count: int = 0
         self._bulk_capture_items: list[FrameResult] = []  # session-local list for stable grid
-        self._undo_stack: list[tuple[list[str], dict[str, Optional[str]]]] = []
 
-        # ── Score sort state ─────────────────────────────────────────────
         self._model_path: str = ""
-        # {screenshot_id: (p_true_label, p_ad)} — populated on demand, cleared on model change
-        self._score_cache: dict[int, tuple[float, float]] = {}
-        self._bulk_n_scored: int = 0
-        self._bulk_n_unscored: int = 0
+        self._review: Optional[ReviewWindow] = None  # opened from the Window menu
+        self._models: Optional[ModelBrowser] = None   # likewise
 
         # ── Grid rendering state ─────────────────────────────────────────
         self._grid_children: list[QWidget] = []
@@ -406,32 +387,7 @@ class HushApp(QMainWindow):
         header_layout.addWidget(mode_bar)
         self._update_mode_buttons()
 
-        # Models button
-        self._models_btn = QPushButton("Models")
-        self._models_btn.setStyleSheet(
-            "QPushButton { background: #2c3e50; color: white; "
-            "border: none; border-radius: 6px; padding: 6px 14px; }"
-            "QPushButton:hover { background: #34495e; }"
-        )
-        self._models_btn.clicked.connect(self._open_model_browser)
-        header_layout.addWidget(self._models_btn)
-
-        # Settings gear button
-        self._settings_btn = QPushButton("Settings")
-        self._settings_btn.setToolTip("Settings")
-        self._settings_btn.setStyleSheet(
-            "QPushButton { background: #2c3e50; color: white; "
-            "border: none; border-radius: 6px; padding: 6px 14px; }"
-            "QPushButton:hover { background: #34495e; }"
-        )
-        self._settings_btn.clicked.connect(self._open_settings)
-        header_layout.addWidget(self._settings_btn)
-
-        # macOS Preferences menu entry (Cmd+,) — Qt auto-moves it to the app menu
-        prefs_action = QAction("Preferences...", self)
-        prefs_action.setMenuRole(QAction.MenuRole.PreferencesRole)
-        prefs_action.triggered.connect(self._open_settings)
-        self.menuBar().addMenu("Hush").addAction(prefs_action)
+        self._build_menus()
 
         # Pause / Start-Stop button
         self._action_btn = QPushButton("\u23f8  Pause")
@@ -452,40 +408,9 @@ class HushApp(QMainWindow):
         bc_layout = QHBoxLayout(self._bulk_controls)
         bc_layout.setContentsMargins(12, 6, 12, 6)
 
-        bc_layout.addWidget(QLabel("Filter:"))
-        self._filter_combo = QComboBox()
-        self._filter_combo.addItems(FILTER_OPTIONS)
-        self._filter_combo.setFixedWidth(130)
-        self._filter_combo.setMinimumHeight(30)
-        self._filter_combo.currentTextChanged.connect(self._apply_bulk_filter)
-        bc_layout.addWidget(self._filter_combo)
-
-        bc_layout.addWidget(QLabel("Search:"))
-        self._search_input = QLineEdit()
-        self._search_input.setFixedWidth(180)
-        self._search_input.returnPressed.connect(self._apply_bulk_filter)
-        bc_layout.addWidget(self._search_input)
-
-        search_btn = QPushButton("Go")
-        search_btn.setFixedWidth(40)
-        search_btn.clicked.connect(self._apply_bulk_filter)
-        bc_layout.addWidget(search_btn)
-
-        clear_btn = QPushButton("\u2715")
-        clear_btn.setFixedWidth(28)
-        clear_btn.clicked.connect(self._clear_search)
-        bc_layout.addWidget(clear_btn)
-
-        bc_layout.addWidget(QLabel("Sort:"))
-        self._sort_combo = QComboBox()
-        self._sort_combo.addItems(["Newest first", "Suspicious first"])
-        self._sort_combo.setFixedWidth(150)
-        self._sort_combo.setMinimumHeight(30)
-        self._sort_combo.setEnabled(False)
-        self._sort_combo.setToolTip("Load a trained model to enable score sort")
-        self._sort_combo.currentTextChanged.connect(self._apply_bulk_filter)
-        bc_layout.addWidget(self._sort_combo)
-
+        hint = QLabel("Captured frames are labeled in Review (\u23182)")
+        hint.setStyleSheet("color: #566573;")
+        bc_layout.addWidget(hint)
         bc_layout.addStretch()
 
         bc_layout.addWidget(QLabel("Interval:"))
@@ -499,18 +424,6 @@ class HushApp(QMainWindow):
         bc_layout.addWidget(self._interval_spin)
 
         bc_layout.addStretch()
-
-        self._btn_prev = QPushButton("\u2039 Prev")
-        self._btn_prev.clicked.connect(self._prev_page)
-        bc_layout.addWidget(self._btn_prev)
-
-        self._page_label = QLabel("Page 1/1")
-        self._page_label.setFont(QFont("Helvetica", 10))
-        bc_layout.addWidget(self._page_label)
-
-        self._btn_next = QPushButton("Next \u203a")
-        self._btn_next.clicked.connect(self._next_page)
-        bc_layout.addWidget(self._btn_next)
 
         self._bulk_controls.setVisible(False)
         main_layout.addWidget(self._bulk_controls)
@@ -562,6 +475,8 @@ class HushApp(QMainWindow):
         self._grid_surface = QWidget()
         self._grid_surface.setStyleSheet("background: #ecf0f1;")
         self._scroll_area.setWidget(self._grid_surface)
+        self._tiles = TileInteraction(self._scroll_area, on_press=self._on_thumb_clicked,
+                                      on_drag=self._on_drag_to, rebuild=self._render_grid)
         main_layout.addWidget(self._scroll_area, stretch=1)
 
         # ── Legend bar ───────────────────────────────────────────────────
@@ -582,6 +497,43 @@ class HushApp(QMainWindow):
 
         # Keyboard shortcuts
         QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo)
+
+    def _build_menus(self):
+        """Hush: Settings. Window: Monitor, Review, Models."""
+        settings = QAction("Settings\u2026", self)
+        settings.setMenuRole(QAction.MenuRole.PreferencesRole)  # macOS puts it in the app menu
+        settings.setShortcut(QKeySequence.StandardKey.Preferences)
+        settings.triggered.connect(self._open_settings)
+        self.menuBar().addMenu("Hush").addAction(settings)
+
+        window = self.menuBar().addMenu("Window")
+        for text, shortcut, slot in (("Monitor", "Ctrl+1", self._show_monitor),
+                                     ("Review", "Ctrl+2", self._open_review),
+                                     ("Models", "Ctrl+3", self._open_model_browser)):
+            action = QAction(text, self)
+            action.setShortcut(QKeySequence(shortcut))  # Ctrl is ⌘ on macOS
+            action.triggered.connect(slot)
+            window.addAction(action)
+
+    def _show_monitor(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _open_review(self):
+        """Open the Review window, or bring it forward if it's already open."""
+        if self._review is None:
+            self._review = ReviewWindow(self._store, self.args.db, parent=self)
+            self._review.setWindowFlag(Qt.WindowType.Window)
+            self._review.set_model_path(self._model_path)
+            self.training_data_changed.connect(self._reload_review)
+        self._review.show()
+        self._review.raise_()
+        self._review.activateWindow()
+
+    def _reload_review(self):
+        if self._review is not None and self._review.isVisible():
+            self._review.reload(keep_selection=True)
 
     @staticmethod
     def _control_button(text: str, color: str, on_click) -> QPushButton:
@@ -606,11 +558,8 @@ class HushApp(QMainWindow):
             )
         else:
             self._legend_label.setText(
-                f"{SELECT_HINT}  \u00b7  "
-                "A = ad   C = content   N = neither   X = ignore   D = delete  \u00b7  "
-                "Z = zoom   Cmd+A = select all   Esc = deselect  \u00b7  "
-                "\u2190/\u2192 = page   Ctrl+Z = undo"
-            )
+                "Bulk Capture saves a frame every few seconds  \u00b7  "
+                "label them in Review (\u23182)  \u00b7  Z = zoom")
 
     def _update_mode_buttons(self):
         active_style = (
@@ -655,16 +604,10 @@ class HushApp(QMainWindow):
             self._run_correction(self._fix_wrong_mute)
         elif key == "m" and self._mode == MODE_LIVE:
             self._on_missed_ad_key()
-        elif key == "d" and self._mode == MODE_BULK and self._sel.count() > 0:
-            self._delete_selected()
         elif key == "z":
             self._open_zoom_for_last_clicked()
         elif event.key() == Qt.Key.Key_Escape:
             self._on_escape()
-        elif event.key() == Qt.Key.Key_Left and self._mode == MODE_BULK:
-            self._prev_page()
-        elif event.key() == Qt.Key.Key_Right and self._mode == MODE_BULK:
-            self._next_page()
         elif (event.modifiers() & Qt.KeyboardModifier.ControlModifier
               and event.key() == Qt.Key.Key_A):
             self._select_all_visible()
@@ -694,7 +637,7 @@ class HushApp(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self._mode == MODE_BULK and not self._bulk_capturing:
+        if self._mode == MODE_BULK:
             self._render_grid()
 
     # ── Mode switching ────────────────────────────────────────────────────────
@@ -719,7 +662,6 @@ class HushApp(QMainWindow):
         if self._server.extension.connected:
             self._server.set_mode("idle")
 
-        self._reload_bulk_data()
         self._render_grid()
         QTimer.singleShot(0, self._render_grid)
         self._update_status()
@@ -795,12 +737,11 @@ class HushApp(QMainWindow):
             self._model_path = model_path
             self._model_summary = self._describe_model()
             self._training = RemoteTraining(text=self._model_summary)
-            self._score_cache = {}
-            self._sort_combo.setEnabled(True)
-            self._sort_combo.setToolTip("")
+            if self._review is not None:
+                self._review.set_model_path(model_path)
+            if self._models is not None:
+                self._models.set_active_model(model_path)
             self._statusbar.showMessage(f"Model: {self._model_name}")
-            if self._mode == MODE_BULK and not self._bulk_capturing:
-                self._apply_bulk_filter(clear_selection=False)
         except Exception as e:
             logger.error("Failed to load model: %s", e)
             self._statusbar.showMessage(f"Model error: {e}")
@@ -834,11 +775,16 @@ class HushApp(QMainWindow):
         return self._sandbox_controls.predicted
 
     def _open_model_browser(self):
-        active = self._store.get_setting(KEY_ACTIVE_MODEL, '')
-        browser = ModelBrowser(self.args.db, self.args.models_dir, active_model_path=active,
-                               parent=self)
-        browser.model_selected.connect(self._load_model)
-        browser.exec()
+        """Open the Models window, or bring it forward. Not modal."""
+        if self._models is None:
+            active = self._store.get_setting(KEY_ACTIVE_MODEL, '')
+            self._models = ModelBrowser(self.args.db, self.args.models_dir,
+                                        active_model_path=active, parent=self)
+            self._models.setModal(False)
+            self._models.model_selected.connect(self._load_model)
+        self._models.show()
+        self._models.raise_()
+        self._models.activateWindow()
 
     # ── Settings ──────────────────────────────────────────────────────────────
 
@@ -929,8 +875,6 @@ class HushApp(QMainWindow):
         if self._bulk_capturing:
             self._bulk_capturing = False
             self._server.set_mode("idle")
-            # Transition to browse grid backed by full DB
-            self._reload_bulk_data()
         else:
             if not self._server.extension.connected:
                 logger.warning("Cannot start capture: extension not connected")
@@ -1027,6 +971,7 @@ class HushApp(QMainWindow):
             os.remove(path)
             return
         self._bulk_session_count += 1
+        self.training_data_changed.emit()
 
         # Append to session-local list (not a full DB reload) so existing
         # thumbnails don't shift. The capturing grid renders from this list.
@@ -1064,96 +1009,6 @@ class HushApp(QMainWindow):
             if self._bulk_capturing:
                 self._bulk_capturing = False
         self._update_status()
-
-    # ── Bulk data loading ─────────────────────────────────────────────────────
-
-    def _reload_bulk_data(self, clear_selection: bool = True):
-        self._bulk_all_rows = self._store.get_all()
-        # Auto-purge missing files
-        missing = [r["filename"] for r in self._bulk_all_rows
-                   if not os.path.isfile(r["filename"])]
-        if missing:
-            self._store.delete_screenshots(missing)
-            missing_set = set(missing)
-            self._bulk_all_rows = [
-                r for r in self._bulk_all_rows if r["filename"] not in missing_set
-            ]
-        self._apply_bulk_filter(clear_selection=clear_selection)
-
-    def _apply_bulk_filter(self, _text=None, clear_selection: bool = True):
-        fval = self._filter_combo.currentText()
-        search = self._search_input.text().strip()
-
-        rows = self._bulk_all_rows
-        label_filter = FILTER_TO_LABEL.get(fval)
-        if label_filter == "unlabeled":
-            rows = [r for r in rows if r["label"] is None]
-        elif label_filter is not None:
-            rows = [r for r in rows if r["label"] == label_filter]
-        if search:
-            rows = [r for r in rows if search in r["filename"]]
-
-        if self._sort_combo.currentText() == "Suspicious first" and self._model_path:
-            if not self._score_cache:
-                try:
-                    self._score_cache = score_labeled_frames(self.args.db, self._model_path)
-                except Exception:
-                    logger.exception("score_labeled_frames failed; falling back to newest-first")
-                    self._score_cache = {}
-            self._bulk_filtered_rows = sorted(
-                rows,
-                key=lambda r: self._score_cache.get(r["id"], (float('inf'), None))[0],
-            )
-            self._bulk_n_scored = sum(1 for r in rows if r["id"] in self._score_cache)
-            self._bulk_n_unscored = len(rows) - self._bulk_n_scored
-        else:
-            self._bulk_filtered_rows = list(reversed(rows))  # newest first
-            self._bulk_n_scored = 0
-            self._bulk_n_unscored = 0
-
-        # Clamp page
-        max_page = max(0, self._bulk_total_pages() - 1)
-        self._bulk_page = min(self._bulk_page, max_page)
-        if clear_selection:
-            self._sel.clear()
-        self._render_grid()
-        self._update_status()
-
-    def _clear_search(self):
-        self._search_input.clear()
-        self._apply_bulk_filter()
-
-    # ── Bulk pagination ───────────────────────────────────────────────────────
-
-    def _bulk_page_size(self) -> int:
-        grid_width = max(self._scroll_area.viewport().width(), 600)
-        grid_height = max(self._scroll_area.viewport().height(), 200)
-        n_cols = max(1, (grid_width - GRID_MARGIN * 2) // CELL_W)
-        n_rows = max(1, (grid_height - GRID_MARGIN * 2) // CELL_H)
-        return n_cols * n_rows
-
-    def _bulk_total_pages(self) -> int:
-        ps = self._bulk_page_size()
-        return max(1, math.ceil(len(self._bulk_filtered_rows) / ps))
-
-    def _bulk_current_page_rows(self) -> list[dict]:
-        ps = self._bulk_page_size()
-        start = self._bulk_page * ps
-        return self._bulk_filtered_rows[start:start + ps]
-
-    def _prev_page(self):
-        if self._bulk_page > 0:
-            self._bulk_page -= 1
-            self._sel.clear()
-            self._render_grid()
-            self._update_status()
-
-    def _next_page(self):
-        if self._bulk_page < self._bulk_total_pages() - 1:
-            self._bulk_page += 1
-            self._sel.clear()
-            self._render_grid()
-            self._update_status()
 
     # ── Helpers for visible items ─────────────────────────────────────────────
 
@@ -1284,44 +1139,19 @@ class HushApp(QMainWindow):
         """Return ordered list of selection keys for currently visible items."""
         if self._mode == MODE_LIVE:
             return [r.frame_id for r in self._live_display_items()]
-        elif self._bulk_capturing:
-            return [r.path for r in reversed(self._bulk_capture_items)]
-        else:
-            return [r["filename"] for r in self._bulk_current_page_rows()]
+        return [r.path for r in reversed(self._bulk_capture_items)]
 
     def _visible_items(self) -> list[FrameResult]:
         """Return ordered list of FrameResult for currently visible items."""
         if self._mode == MODE_LIVE:
             return self._live_display_items()
-        elif self._bulk_capturing:
-            return list(reversed(self._bulk_capture_items))
-        else:
-            return [self._row_to_result(r) for r in self._bulk_current_page_rows()]
-
-    def _row_to_result(self, row: dict) -> FrameResult:
-        """Convert a DB row to a FrameResult for display in FrameThumb."""
-        label = row.get("label")
-        score = self._score_cache.get(row["id"])
-        prob_ad = score[1] if score is not None else None
-        return FrameResult(
-            path=row["filename"],
-            captured_at=row.get("captured_at", ""),
-            pred_label=label,
-            prob_ad=prob_ad,
-            probs=None,
-            uncertain=False,
-            fsm_action=None,
-            relabeled=label is not None,
-            user_label=label,
-        )
+        return list(reversed(self._bulk_capture_items))
 
     # ── Grid rendering ────────────────────────────────────────────────────────
 
     def _render_grid(self):
-        if self._rebuild_would_break_a_drag():
-            self._render_pending = True  # caught up on release
-            return
-        self._render_pending = False
+        if not self._tiles.may_rebuild():
+            return  # a drag is using the tiles; rebuilt on release
         # Stop running animations and remove old widgets
         for anim in self._animations:
             anim.stop()
@@ -1333,10 +1163,8 @@ class HushApp(QMainWindow):
 
         if self._mode == MODE_LIVE:
             self._render_live_grid()
-        elif self._bulk_capturing:
-            self._render_bulk_capturing_grid()
         else:
-            self._render_bulk_browse_grid()
+            self._render_bulk_capturing_grid()
 
     def _render_live_grid(self):
         """Live mode: newest at top, fill right-to-left, slide-down animation.
@@ -1420,9 +1248,7 @@ class HushApp(QMainWindow):
                     selected=self._sel.is_selected(self._sel_key(result)),
                     parent=self._grid_surface,
                 )
-                widget.pressed.connect(self._on_thumb_pressed)
-                widget.dragged.connect(self._on_thumb_dragged)
-                widget.released.connect(self._on_thumb_released)
+                self._tiles.attach(widget)
                 self._fade_in_if_new(widget, now)
 
                 if slide_down:
@@ -1523,9 +1349,7 @@ class HushApp(QMainWindow):
                     selected=self._sel.is_selected(self._sel_key(result)),
                     parent=self._grid_surface,
                 )
-                widget.pressed.connect(self._on_thumb_pressed)
-                widget.dragged.connect(self._on_thumb_dragged)
-                widget.released.connect(self._on_thumb_released)
+                self._tiles.attach(widget)
 
                 if slide_down:
                     start = QPoint(x, y - CELL_H)
@@ -1543,77 +1367,7 @@ class HushApp(QMainWindow):
             widget.show()
             self._grid_children.append(widget)
 
-    def _render_bulk_browse_grid(self):
-        """Bulk Capture browsing: standard left-to-right, top-to-bottom."""
-        grid_width = max(self._scroll_area.viewport().width(), 600)
-        n_cols = max(1, (grid_width - GRID_MARGIN * 2) // CELL_W)
-
-        page_rows = self._bulk_current_page_rows()
-        items = [self._row_to_result(r) for r in page_rows]
-
-        n_rows = max(1, math.ceil(len(items) / n_cols)) if items else 1
-        self._grid_surface.setMinimumHeight(
-            GRID_MARGIN * 2 + n_rows * CELL_H
-        )
-
-        if not items:
-            lbl = QLabel("No images to display.")
-            lbl.setStyleSheet("color: #7f8c8d;")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setParent(self._grid_surface)
-            lbl.move(GRID_MARGIN, GRID_MARGIN + 60)
-            lbl.resize(grid_width - GRID_MARGIN * 2, 40)
-            lbl.show()
-            self._grid_children.append(lbl)
-            return
-
-        for i, result in enumerate(items):
-            row, col = divmod(i, n_cols)
-            x = GRID_MARGIN + col * CELL_W
-            y = GRID_MARGIN + row * CELL_H
-
-            widget = FrameThumb(
-                result, idx=i,
-                selected=self._sel.is_selected(self._sel_key(result)),
-                parent=self._grid_surface,
-            )
-            widget.pressed.connect(self._on_thumb_pressed)
-            widget.dragged.connect(self._on_thumb_dragged)
-            widget.released.connect(self._on_thumb_released)
-            widget.move(x, y)
-            widget.show()
-            self._grid_children.append(widget)
-
-        # Update page controls
-        self._page_label.setText(
-            f"Page {self._bulk_page + 1}/{self._bulk_total_pages()}"
-        )
-        self._btn_prev.setEnabled(self._bulk_page > 0)
-        self._btn_next.setEnabled(
-            self._bulk_page < self._bulk_total_pages() - 1
-        )
-
     # ── Thumbnail click handling ──────────────────────────────────────────────
-
-    def _on_thumb_pressed(self, idx: int, shift: bool, toggle: bool):
-        """The mouse went down on a tile: until it's released, the grid isn't
-        rebuilt, since the pressed tile must live to receive the drag."""
-        self._pointer_down = True
-        self._on_thumb_clicked(idx, shift, toggle)
-
-    def _on_thumb_released(self):
-        self._pointer_down = False
-        if self._render_pending:
-            self._render_grid()
-
-    def _rebuild_would_break_a_drag(self) -> bool:
-        if self._pointer_down and not self._left_button_down():
-            self._pointer_down = False  # a release we never saw, e.g. after switching apps
-        return self._pointer_down
-
-    @staticmethod
-    def _left_button_down() -> bool:
-        return bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
 
     def _on_thumb_clicked(self, idx: int, shift: bool = False, toggle: bool = False):
         """A press on a tile: click, shift-click or ⌘-click (see SelectionManager)."""
@@ -1623,19 +1377,16 @@ class HushApp(QMainWindow):
                         toggle=toggle and not in_missed_ad)
         self._after_user_selection()
 
-    def _on_thumb_dragged(self, global_pos: QPoint):
+    def _on_drag_to(self, idx: int):
         """Dragging from a pressed tile selects the run to the tile under the pointer."""
-        self._autoscroll(global_pos)
-        thumb = self._thumb_at(global_pos)
-        if thumb is not None:
-            self._sel.drag_to(thumb.idx, self._visible_keys())
-            self._after_user_selection()
+        self._sel.drag_to(idx, self._visible_keys())
+        self._after_user_selection()
 
     def _after_user_selection(self):
         if self._mode == MODE_LIVE and self._missed_ad is not None:
             self._missed_ad_follows_selection()
         # In place, not a rebuild: a drag needs the pressed tile to stay alive.
-        self._refresh_selection_marks()
+        show_selection(self._grid_children, lambda r: self._sel.is_selected(self._sel_key(r)))
         self._update_status()
 
     def _missed_ad_follows_selection(self):
@@ -1644,27 +1395,6 @@ class HushApp(QMainWindow):
         if ids:
             self._missed_ad.set_frames(self._history, ids[0], ids[-1])
         self._select_missed_ad(anchor_at_newest=False)
-
-    def _refresh_selection_marks(self):
-        for widget in self._grid_children:
-            if isinstance(widget, FrameThumb):
-                widget.set_selected(self._sel.is_selected(self._sel_key(widget.result)))
-
-    def _thumb_at(self, global_pos: QPoint) -> Optional["FrameThumb"]:
-        widget = self._grid_surface.childAt(self._grid_surface.mapFromGlobal(global_pos))
-        while widget is not None and not isinstance(widget, FrameThumb):
-            widget = widget.parentWidget()
-        return widget
-
-    def _autoscroll(self, global_pos: QPoint):
-        """Dragging near the top or bottom of the grid scrolls it."""
-        viewport = self._scroll_area.viewport()
-        y = viewport.mapFromGlobal(global_pos).y()
-        bar = self._scroll_area.verticalScrollBar()
-        if y < AUTOSCROLL_MARGIN:
-            bar.setValue(bar.value() - AUTOSCROLL_STEP)
-        elif y > viewport.height() - AUTOSCROLL_MARGIN:
-            bar.setValue(bar.value() + AUTOSCROLL_STEP)
 
     def _select_missed_ad(self, anchor_at_newest: bool = True):
         """Select exactly the missed-ad range's frames that the grid shows.
@@ -1684,10 +1414,8 @@ class HushApp(QMainWindow):
         if self._sel.count() == 0:
             return
 
-        if self._mode == MODE_LIVE:
+        if self._mode == MODE_LIVE:  # captured frames are labeled in Review
             self._relabel_selected_live(label)
-        else:
-            self._relabel_selected_bulk(label)
 
     def _relabel_selected_live(self, label: str):
         """Relabel selected frames in Live mode — save to screenshots/ and DB."""
@@ -1696,80 +1424,15 @@ class HushApp(QMainWindow):
         selected = self._sel.selected
         frames = [r for r in self._history if r.frame_id in selected]
         self._last_correction = self._pipeline.relabel_frames(frames, label)
+        self.training_data_changed.emit()
         self._sel.clear()  # labeling is done with these frames: the grid catches up
         self._render_grid()
         self._update_status()
 
-    def _relabel_selected_bulk(self, label: str):
-        """Relabel selected frames in Bulk mode — update DB labels."""
-        selected = set(self._sel.selected)
-        filenames = list(selected)
-
-        # Record old labels for undo
-        old_labels = {
-            r["filename"]: r["label"]
-            for r in self._bulk_all_rows
-            if r["filename"] in selected
-        }
-        self._undo_stack.append((filenames, old_labels))
-
-        self._store.set_labels_bulk(filenames, label)
-
-        # Update in-memory rows (browse mode)
-        for r in self._bulk_all_rows:
-            if r["filename"] in selected:
-                r["label"] = label
-
-        # Update in-memory items (capture mode — _bulk_capture_items is the
-        # source of truth while capturing; _bulk_all_rows isn't populated yet)
-        for item in self._bulk_capture_items:
-            if item.path in selected:
-                item.user_label = label
-                item.relabeled = True  # gates border-color in FrameThumb
-
-        # Keep the selection, minus anything the filter now hides: the next
-        # keypress must never relabel frames that aren't on screen.
-        self._apply_bulk_filter(clear_selection=False)
-        self._sel.retain(self._visible_keys())
-        self._render_grid()
-
-    def _delete_selected(self):
-        """Delete selected frames in Bulk mode — remove from disk and DB."""
-        selected = set(self._sel.selected)
-        filenames = list(selected)
-
-        for f in filenames:
-            try:
-                os.remove(f)
-            except FileNotFoundError:
-                pass
-
-        self._store.delete_screenshots(filenames)
-        self._bulk_all_rows = [
-            r for r in self._bulk_all_rows if r["filename"] not in selected
-        ]
-        self._sel.clear()
-        self._apply_bulk_filter()
-
     def _undo(self):
-        """Undo the last label action: the last correction in Monitor mode,
-        the last bulk relabel in Training Data mode."""
+        """Undo the last correction (Ctrl+Z); Review has its own undo."""
         if self._mode == MODE_LIVE:
             self._run_correction(self._undo_correction)
-            return
-        if not self._undo_stack:
-            return
-
-        filenames, old_labels = self._undo_stack.pop()
-        to_clear = [f for f, lbl in old_labels.items() if lbl is None]
-        if to_clear:
-            self._store.clear_labels_bulk(to_clear)
-        for lbl in ("ad", "content", "neither", "ignore"):
-            subset = [f for f, old in old_labels.items() if old == lbl]
-            if subset:
-                self._store.set_labels_bulk(subset, lbl)
-
-        self._reload_bulk_data()
 
     # ── Zoom ──────────────────────────────────────────────────────────────────
 
@@ -1783,9 +1446,6 @@ class HushApp(QMainWindow):
         zoom = ZoomWindow(items, start_idx, parent=self)
         zoom.relabeled.connect(
             lambda idx, label: self._on_zoom_relabel(items, idx, label)
-        )
-        zoom.deleted.connect(
-            lambda idx: self._on_zoom_delete(items, idx)
         )
         zoom.navigated.connect(self._on_zoom_navigate)
         zoom.undo_requested.connect(self._undo)
@@ -1808,40 +1468,10 @@ class HushApp(QMainWindow):
             return
         item = items[idx]
 
-        if self._mode == MODE_LIVE:
-            if self._pipeline:
-                self._pipeline.relabel_frames([item], label)
-        else:
-            old_label = next(
-                (r["label"] for r in self._bulk_all_rows if r["filename"] == item.path),
-                None,
-            )
-            self._undo_stack.append(([item.path], {item.path: old_label}))
-            self._store.set_label(item.path, label)
-            self._reload_bulk_data()
-
+        if self._mode == MODE_LIVE and self._pipeline:
+            self._pipeline.relabel_frames([item], label)
+            self.training_data_changed.emit()
         self._render_grid()
-
-    def _on_zoom_delete(self, items: list[FrameResult], idx: int):
-        if self._mode != MODE_BULK:
-            return
-        if idx < 0 or idx >= len(items):
-            return
-        item = items[idx]
-
-        try:
-            os.remove(item.path)
-        except FileNotFoundError:
-            pass
-
-        self._store.delete_screenshots([item.path])
-        items.pop(idx)
-
-        deleted = {item.path}
-        self._bulk_all_rows = [
-            r for r in self._bulk_all_rows if r["filename"] not in deleted
-        ]
-        self._apply_bulk_filter()
 
     # ── Status display ────────────────────────────────────────────────────────
 
@@ -1939,6 +1569,7 @@ class HushApp(QMainWindow):
             return False
         had_missed_ad = self._missed_ad is not None
         action(**args)
+        self.training_data_changed.emit()  # most corrections write labels
         if self._missed_ad is not None:
             self._select_missed_ad()  # the desktop mirrors the range, whoever moved it
         elif had_missed_ad:
@@ -2251,45 +1882,10 @@ class HushApp(QMainWindow):
                 "border: none; border-radius: 6px; padding: 6px 14px; }"
             )
 
-        # Info label — label stats
-        total = len(self._bulk_all_rows)
-        unlabeled = sum(1 for r in self._bulk_all_rows if r["label"] is None)
-        n_ad = sum(1 for r in self._bulk_all_rows if r["label"] == "ad")
-        n_content = sum(1 for r in self._bulk_all_rows if r["label"] == "content")
-        sel_count = self._sel.count()
-        sel_text = f"  \u00b7  {sel_count} selected" if sel_count else ""
-
-        self._info_label.setText(
-            f"{total} frames  \u00b7  {unlabeled} unlabeled"
-            f"  \u00b7  {n_ad} ad  \u00b7  {n_content} content{sel_text}"
-        )
-
-        # Status bar
+        self._info_label.setText(f"Session: {plural(self._bulk_session_count, 'frame')} captured")
         conn = "Connected" if self._server.extension.connected else "Disconnected"
-        showing = len(self._bulk_filtered_rows)
-        if self._sort_combo.currentText() == "Suspicious first" and self._bulk_n_scored:
-            if self._bulk_n_unscored:
-                score_msg = (f"  \u00b7  Score: {self._bulk_n_scored} scored, "
-                             f"{self._bulk_n_unscored} unscored (retrain to include)")
-            else:
-                score_msg = f"  \u00b7  Score: {self._bulk_n_scored} scored"
-        else:
-            score_msg = ""
         self._statusbar.showMessage(
-            f"Extension: {conn}  \u00b7  "
-            f"Showing: {showing}/{total}  \u00b7  "
-            f"Session: {self._bulk_session_count} captured"
-            f"{score_msg}"
-        )
-
-        # Page controls
-        self._page_label.setText(
-            f"Page {self._bulk_page + 1}/{self._bulk_total_pages()}"
-        )
-        self._btn_prev.setEnabled(self._bulk_page > 0)
-        self._btn_next.setEnabled(
-            self._bulk_page < self._bulk_total_pages() - 1
-        )
+            f"Extension: {conn}  \u00b7  Label captured frames in Review (\u23182)")
 
     # ── Cleanup ───────────────────────────────────────────────────────────────
 
