@@ -100,7 +100,7 @@ def make_sandbox_app(qapp, production, sandbox_parent, monkeypatch):
         pipeline.store = app._store
         pipeline.screenshot_dir = args.screenshot_dir
         pipeline.prediction_override = app._sandbox_prediction
-        app._pipeline = pipeline
+        app._session.pipeline = pipeline
         app._mode = MODE_LIVE
         apps.append(app)
         return app
@@ -157,14 +157,14 @@ class TestSandboxApp:
         _tick(app, 2)
         assert app._server.extension.muted
 
-        app._fix_wrong_mute()
+        app._session.fix_wrong_mute()
 
         assert not app._server.extension.muted
-        assert app._last_correction.label == "content"
+        assert app._session.last_correction.label == "content"
 
     def test_new_pipelines_get_the_override(self, make_sandbox_app):
         app = make_sandbox_app()
-        app._pipeline = None
+        app._session.pipeline = None
         with patch("hush.v2app.FramePipeline") as pipeline_cls:
             app._install_model({"extractor": "clip"}, "m.joblib")
         assert pipeline_cls.call_args.kwargs["prediction_override"] == app._sandbox_prediction
@@ -203,7 +203,7 @@ class TestSandboxBar:
         app = make_sandbox_app()
         app._sandbox_bar.predicted_buttons["ad"].click()
         _tick(app, 1)
-        assert app._history[-1].pred_label == "ad"
+        assert app._session.history[-1].pred_label == "ad"
 
     def test_true_button_sets_the_next_frame(self, make_sandbox_app):
         app = make_sandbox_app()
@@ -237,8 +237,8 @@ def test_a_sandbox_session_leaves_the_real_data_untouched(make_sandbox_app, prod
     # Monitor: a wrong mute, its fix, an undo, and a desktop relabel.
     app._sandbox_controls.predicted = "ad"
     _tick(app, 3)
-    app._fix_wrong_mute()
-    app._undo_correction()
+    app._session.fix_wrong_mute()
+    app._session.undo_correction()
     app._on_thumb_clicked(0, False)
     app._relabel_selected("ad")
     assert os.listdir(sandbox_shots)  # the session really wrote frames

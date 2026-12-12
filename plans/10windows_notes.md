@@ -24,3 +24,16 @@
 - From review: the Models dialog was modal (`exec()`), blocking the main window and Review. It's now one non-modal window: `HushApp._open_model_browser` creates it once and brings it forward; it reloads its list on show and on `set_active_model` (called from `_load_model`, so Retrain and Settings changes show up), keeping the selected row. "Use This Model" no longer closes it.
 - Train Model stays application-modal. A dialog modal to Models alone isn't possible in Qt (window-modal blocks the parent's whole ancestry, which includes the main window), and a non-modal Train would need a guard against running alongside Retrain. Retrain covers training without blocking.
 - Tests: Use This Model keeps the window open and marks the model; a change elsewhere moves the mark and keeps the selection; one window, not modal, main window still enabled. `TestTrainingRuns._record_run` became a static method so the new fixture can use it. 533 tests.
+
+## Phase 3: a monitor session without Qt (2026-12-12)
+
+- **`MonitorSession`** (`src/hush/monitor_session.py`, 290 lines) owns the pipeline, history and frame count, the pending manual mute and unmute, the last correction, the missed ad and whether it muted, and the actions: `process_frame` (returns the frame and any that aged out, so the window can fix its selection and held grid), `manual_mute_changed`, `connection_lost`, `relabel_frames`, `relabel_frame_by_id`, `undo_correction`, `fix_wrong_mute`, `cancel_override`, the missed-ad lifecycle, and `reset`. `WRONG_MUTE_HOLD_S` and `WRONG_MUTE_GRACE_S` moved with it. It mutes through an injected `audio` (the server or the sandbox source), not by returning instructions: simpler, and a mock in tests.
+- **`HushApp`** keeps the widgets, selection, held grid and redraws, Pause, Retrain's worker, and `_run_correction`, now dispatching to session methods. `v2app.py` went from 2,411 lines (after Phase 1) to 1,789.
+- `can_start_missed_ad` stays one rule: the session builds a `MonitorState` from its own facts and asks `monitor_bar`.
+- **Tests.** `FakeApp` is gone. `test_monitor_session.py` (34) tests the session directly; its frames now really consume the pending manual mute (the fake fed the pipeline directly and the tests faked the consumption by hand). `test_remote_commands.py` keeps dispatch, retrain and the model summary on a real `HushApp`. `test_model_install.py`'s stand-in holds a real session; teardown details moved to the session's tests.
+- **Checked in the sandbox** by reading the bar through a whole flow (Wrong mute → override with countdown → Cancel override; Missed ad → Ad over → Mark as ad, 7 frames labeled → the override after an unmute): the same as before.
+
+### Also in this round
+
+- **Header text.** The line beside the status (last prediction and streaks) went from 11 pt to 15 pt (`HEADER_INFO_FONT_PT`).
+- **A faded-in tile didn't scroll** with the rest of the grid. A widget that keeps a `QGraphicsOpacityEffect` isn't moved properly when its scroll area scrolls, and a tile kept its effect (at full opacity) until the next redraw. `fade` now removes the effect when a fade-in finishes (guarded with `sip.isdeleted`, since a redraw may have replaced the tile). An offscreen grab can't show the glitch (it repaints everything); a test checks the effect is gone after the fade. 545 tests.

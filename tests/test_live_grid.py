@@ -17,7 +17,7 @@ from PyQt6.QtGui import QKeyEvent  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QMenu  # noqa: E402
 
 from hush.server import FrameData  # noqa: E402
-from hush.grid_widgets import SELECTION_COLOR, TAG_LABELED, FrameThumb  # noqa: E402
+from hush.grid_widgets import FADE_S, SELECTION_COLOR, TAG_LABELED, FrameThumb  # noqa: E402
 from hush.v2app import MODE_BULK, MODE_LIVE, HushApp  # noqa: E402
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes  # noqa: E402
 
@@ -46,7 +46,7 @@ def make_app(qapp, tmp_path):
         pipeline = make_fake_pipeline()
         pipeline.screenshot_dir = str(tmp_path / "shots")
         os.makedirs(pipeline.screenshot_dir, exist_ok=True)
-        app._pipeline = pipeline
+        app._session.pipeline = pipeline
         app._mode = MODE_LIVE
         apps.append(app)
         return app
@@ -66,7 +66,7 @@ def _press(app, key, text=""):
 
 
 def _newest(app):
-    return app._history[-1]
+    return app._session.history[-1]
 
 
 class TestFrozenDisplay:
@@ -101,8 +101,8 @@ class TestFrozenDisplay:
         _feed(app, 2)
         app._on_thumb_clicked(0, False)
         _feed(app, 4)
-        assert len(app._history) == 6
-        assert app._live_frame_count == 6
+        assert len(app._session.history) == 6
+        assert app._session.frame_count == 6
 
     def test_thaws_before_a_shown_frame_ages_out(self, make_app):
         app = make_app(history_size=6)
@@ -126,7 +126,7 @@ class TestMonitorRelabel:
         _press(app, Qt.Key.Key_C, "c")
 
         assert frame.user_label == "content"
-        assert frame.path.startswith(app._pipeline.screenshot_dir)  # it moved
+        assert frame.path.startswith(app._session.pipeline.screenshot_dir)  # it moved
         assert app._sel.count() == 0
         assert not app._live_display.frozen
 
@@ -140,7 +140,7 @@ class TestMonitorRelabel:
         app._undo()
 
         assert not frame.relabeled
-        assert app._last_correction is None
+        assert app._session.last_correction is None
 
 
 # ── Monitor controls bar (08 Phase 2) ─────────────────────────────────────────
@@ -152,7 +152,7 @@ CONTENT_PROBS = [0.03, 0.95, 0.02]
 
 
 def _feed_probs(app, probs, n):
-    app._pipeline._clf.predict_proba.return_value = np.array([probs])
+    app._session.pipeline._clf.predict_proba.return_value = np.array([probs])
     _feed(app, n)
 
 
@@ -176,7 +176,7 @@ class TestControlsBar:
         app = make_app()
         _feed_probs(app, AD_PROBS, 2)
         _press(app, Qt.Key.Key_W, "w")
-        assert app._last_correction.label == "content"
+        assert app._session.last_correction.label == "content"
         app._server.unmute.assert_called()
         assert not app._wrong_mute_btn.isEnabled()
 
@@ -184,13 +184,13 @@ class TestControlsBar:
         app = make_app()
         _feed_probs(app, CONTENT_PROBS, 10)
         _press(app, Qt.Key.Key_M, "m")
-        assert app._missed_ad is not None and app._missed_ad.is_open
+        assert app._session.missed_ad is not None and app._session.missed_ad.is_open
         assert app._missed_ad_btn.text() == "Ad over (M)"
         app._server.mute.assert_called_once()
 
         _press(app, Qt.Key.Key_M, "m")
 
-        assert not app._missed_ad.is_open
+        assert not app._session.missed_ad.is_open
         app._server.unmute.assert_called_once()
         assert app._missed_ad_btn.text() == "Mark as ad (A)"
 
@@ -207,8 +207,8 @@ class TestControlsBar:
         app = make_app()
         _feed_probs(app, AD_PROBS, 2)
         app._mode = MODE_BULK
-        assert app._run_correction(app._fix_wrong_mute) is False
-        assert app._last_correction is None
+        assert app._run_correction(app._session.fix_wrong_mute) is False
+        assert app._session.last_correction is None
 
 
 class TestStatusBarFeedback:
@@ -255,7 +255,7 @@ def _bracketing_app(make_app):
 
 
 def _range_ids(app):
-    return {f.frame_id for f in app._missed_ad.frames(app._history)}
+    return {f.frame_id for f in app._session.missed_ad.frames(app._session.history)}
 
 
 def _ad_over_app(make_app, n_ad=5):
@@ -282,19 +282,19 @@ class TestBracketingWhileTheAdPlays:
 
         assert app._sel.count() == n + 3
         assert app._sel.selected == _range_ids(app)
-        assert app._history[-1].frame_id in app._sel.selected
+        assert app._session.history[-1].frame_id in app._sel.selected
         assert not app._live_display.frozen
 
     def test_a_click_moves_the_start_and_the_end_keeps_following(self, make_app):
         app = _bracketing_app(make_app)
         n = app._sel.count()
-        start_before = app._missed_ad.bounds(app._history)[0]
+        start_before = app._session.missed_ad.bounds(app._session.history)[0]
 
         app._on_thumb_clicked(n, True)  # the frame just before the range; shift is ignored
         _feed_probs(app, CONTENT_PROBS, 1)
 
-        assert app._missed_ad.bounds(app._history)[0] == start_before - 1
-        assert app._missed_ad.is_open
+        assert app._session.missed_ad.bounds(app._session.history)[0] == start_before - 1
+        assert app._session.missed_ad.is_open
         assert app._sel.count() == n + 2
         assert not app._live_display.frozen
 
@@ -313,11 +313,11 @@ class TestBracketingWhileTheAdPlays:
 
         _press(app, Qt.Key.Key_Escape)
 
-        assert app._missed_ad is None
+        assert app._session.missed_ad is None
         app._server.unmute.assert_called_once()
         assert app._sel.count() == 0
         assert not app._paused_label.isVisible()
-        assert not any(f.user_label for f in app._history)
+        assert not any(f.user_label for f in app._session.history)
 
 
 class TestBracketingAfterAdOver:
@@ -339,30 +339,30 @@ class TestBracketingAfterAdOver:
 
     def test_a_shift_click_fixes_the_start(self, make_app):
         app = _ad_over_app(make_app)
-        start, end = app._missed_ad.bounds(app._history)
+        start, end = app._session.missed_ad.bounds(app._session.history)
         shown = app._visible_items()  # newest first
-        second = next(i for i, f in enumerate(shown) if f is app._history[start + 1])
+        second = next(i for i, f in enumerate(shown) if f is app._session.history[start + 1])
 
         app._on_thumb_clicked(second, shift=True)  # the anchor is the newest frame
 
-        assert app._missed_ad.bounds(app._history) == (start + 1, end)
+        assert app._session.missed_ad.bounds(app._session.history) == (start + 1, end)
         assert app._sel.selected == _range_ids(app)
         assert app._live_display.frozen
 
     def test_click_then_shift_click_sets_both_ends(self, make_app):
         app = _ad_over_app(make_app)
-        start, end = app._missed_ad.bounds(app._history)
+        start, end = app._session.missed_ad.bounds(app._session.history)
         index_of = {f.frame_id: i for i, f in enumerate(app._visible_items())}
-        app._on_thumb_clicked(index_of[app._history[end - 1].frame_id])
-        app._on_thumb_clicked(index_of[app._history[start + 1].frame_id], shift=True)
-        assert app._missed_ad.bounds(app._history) == (start + 1, end - 1)
+        app._on_thumb_clicked(index_of[app._session.history[end - 1].frame_id])
+        app._on_thumb_clicked(index_of[app._session.history[start + 1].frame_id], shift=True)
+        assert app._session.missed_ad.bounds(app._session.history) == (start + 1, end - 1)
 
     def test_cmd_click_acts_like_a_plain_click(self, make_app):
         app = _ad_over_app(make_app)
-        start, _ = app._missed_ad.bounds(app._history)
+        start, _ = app._session.missed_ad.bounds(app._session.history)
         index_of = {f.frame_id: i for i, f in enumerate(app._visible_items())}
-        app._on_thumb_clicked(index_of[app._history[start + 1].frame_id], toggle=True)
-        assert app._missed_ad.bounds(app._history) == (start + 1, start + 1)
+        app._on_thumb_clicked(index_of[app._session.history[start + 1].frame_id], toggle=True)
+        assert app._session.missed_ad.bounds(app._session.history) == (start + 1, start + 1)
 
     def test_a_marks_the_range_releases_the_grid_and_logs(self, make_app, caplog):
         app = _ad_over_app(make_app)
@@ -371,8 +371,8 @@ class TestBracketingAfterAdOver:
         with caplog.at_level("INFO"):
             _press(app, Qt.Key.Key_A, "a")
 
-        assert app._missed_ad is None
-        assert {f.frame_id for f in app._history if f.user_label == "ad"} == marked
+        assert app._session.missed_ad is None
+        assert {f.frame_id for f in app._session.history if f.user_label == "ad"} == marked
         assert app._sel.count() == 0
         assert not app._live_display.frozen
         assert "Missed ad marked" in caplog.text
@@ -383,15 +383,15 @@ class TestBracketingAfterAdOver:
 
         _press(app, Qt.Key.Key_C, "c")
 
-        assert app._missed_ad is None
-        assert {f.frame_id for f in app._history if f.user_label == "content"} == selected
+        assert app._session.missed_ad is None
+        assert {f.frame_id for f in app._session.history if f.user_label == "content"} == selected
         assert app._sel.count() == 0
-        assert app._last_correction.label == "content"
+        assert app._session.last_correction.label == "content"
 
     def test_a_phone_cancel_releases_the_grid(self, make_app):
         app = _ad_over_app(make_app)
 
-        app._run_correction(app._cancel_missed_ad)
+        app._run_correction(app._session.cancel_missed_ad)
 
         assert app._sel.count() == 0
         assert not app._live_display.frozen
@@ -403,7 +403,7 @@ class TestSelectionLook:
     def _thumb(self, make_app, selected):
         app = make_app()
         _feed(app, 1)
-        return FrameThumb(app._history[-1], idx=0, selected=selected)
+        return FrameThumb(app._session.history[-1], idx=0, selected=selected)
 
     def _badge(self, thumb):
         return thumb.findChild(QLabel, "selection_badge")
@@ -452,7 +452,7 @@ class TestLiveStrip:
         strip = app._live_strip
         assert len(strip.thumbs) == 3
         assert "3 new frames" in strip.count_label.text()
-        assert strip._shown == tuple(f.frame_id for f in reversed(list(app._history)[-3:]))
+        assert strip._shown == tuple(f.frame_id for f in reversed(list(app._session.history)[-3:]))
 
     def test_drops_the_oldest_when_full_but_counts_them_all(self, make_app):
         app = self._held_app(make_app)
@@ -533,20 +533,20 @@ class TestBarSteps:
         app = make_app()
         _feed_probs(app, CONTENT_PROBS, N_CONTENT)
         app._missed_ad_btn.click()  # Missed ad
-        assert app._missed_ad_playing()
+        assert app._session.missed_ad_playing
         app._missed_ad_btn.click()  # Ad over
-        assert app._missed_ad is not None and not app._missed_ad_playing()
+        assert app._session.missed_ad is not None and not app._session.missed_ad_playing
         marked = _range_ids(app)
         app._missed_ad_btn.click()  # Mark as ad
-        assert app._missed_ad is None
-        assert {f.frame_id for f in app._history if f.user_label == "ad"} == marked
+        assert app._session.missed_ad is None
+        assert {f.frame_id for f in app._session.history if f.user_label == "ad"} == marked
         assert _bar(app) == (["Missed ad (M)", "Wrong mute (W)"], True)
 
     def test_cancel_button_drops_the_missed_ad(self, make_app):
         app = _ad_over_app(make_app)
         app._escape_btn.click()
-        assert app._missed_ad is None
-        assert not any(f.user_label for f in app._history)
+        assert app._session.missed_ad is None
+        assert not any(f.user_label for f in app._session.history)
         assert _bar(app) == (["Missed ad (M)", "Wrong mute (W)"], True)
 
 
@@ -555,7 +555,7 @@ class TestNoMissedAdWhileMuted:
         app = make_app()
         _feed_probs(app, CONTENT_PROBS, 5)
         _feed_probs(app, AD_PROBS, 2)  # Hush mutes on its own
-        assert app._pipeline.fsm.muted
+        assert app._session.pipeline.fsm.muted
         return app
 
     def test_button_is_disabled_and_says_why(self, make_app):
@@ -566,13 +566,13 @@ class TestNoMissedAdWhileMuted:
     def test_m_key_does_nothing(self, make_app):
         app = self._muted_app(make_app)
         _press(app, Qt.Key.Key_M, "m")
-        assert app._missed_ad is None
+        assert app._session.missed_ad is None
         assert app._sel.count() == 0
 
     def test_enabled_again_once_hush_unmutes(self, make_app):
         app = self._muted_app(make_app)
         _feed_probs(app, CONTENT_PROBS, 3)
-        assert not app._pipeline.fsm.muted
+        assert not app._session.pipeline.fsm.muted
         assert app._missed_ad_btn.isEnabled()
 
     def test_a_missed_ad_under_way_can_still_be_finished(self, make_app):
@@ -590,11 +590,11 @@ class TestWrongMuteHold:
         app = make_app()
         _feed_probs(app, AD_PROBS, 2)  # Hush mutes
         _press(app, Qt.Key.Key_W, "w")
-        content_run = app._pipeline.fsm.hold.content_run
+        content_run = app._session.pipeline.fsm.hold.content_run
         with caplog.at_level("INFO"):
             _feed_probs(app, AD_PROBS, 3)
             _feed_probs(app, CONTENT_PROBS, content_run)
-        assert app._pipeline.fsm.hold is None
+        assert app._session.pipeline.fsm.hold is None
         assert "Wrong-mute override ended by steady content" in caplog.text
         assert "longest ad run ignored 3" in caplog.text
 
@@ -608,7 +608,7 @@ class TestWrongMuteOverrideControls:
 
     def test_notice_says_how_long(self, make_app):
         app = self._overridden_app(make_app)
-        run = app._pipeline.fsm.hold.content_run
+        run = app._session.pipeline.fsm.hold.content_run
         assert app._paused_label.text() == WRONG_MUTE_OVERRIDE_TEXT.format(seconds=run * 2)
         _feed_probs(app, CONTENT_PROBS, 3)
         assert app._paused_label.text() == WRONG_MUTE_OVERRIDE_TEXT.format(seconds=(run - 3) * 2)
@@ -624,12 +624,12 @@ class TestWrongMuteOverrideControls:
         app = self._overridden_app(make_app)
         with caplog.at_level("INFO"):
             app._cancel_override_btn.click()
-        assert app._pipeline.fsm.hold is None
+        assert app._session.pipeline.fsm.hold is None
         assert not app._cancel_override_btn.isVisibleTo(app)
         assert not app._paused_label.isVisibleTo(app)
         assert "Wrong-mute override ended by the user" in caplog.text
         _feed_probs(app, AD_PROBS, 2)
-        assert app._pipeline.fsm.muted
+        assert app._session.pipeline.fsm.muted
 
 
 class TestEveryOverrideIsShown:
@@ -655,7 +655,7 @@ class TestEveryOverrideIsShown:
         app._cancel_override_btn.click()
         assert app._live_status_key() != "OVERRIDE"
         _feed_probs(app, AD_PROBS, 2)
-        assert app._pipeline.fsm.muted
+        assert app._session.pipeline.fsm.muted
 
     def test_a_manual_mute_explains_itself_without_cancel(self, make_app):
         app = make_app()
@@ -701,7 +701,7 @@ class TestCatchUpAfterRelease:
         app, _ = self._released(make_app)
         app._catch_up_step()
         assert "5 new frames" in app._live_strip.count_label.text()
-        assert len(app._live_display.new_frames(app._history)) == 5
+        assert len(app._live_display.new_frames(app._session.history)) == 5
         _finish_catch_up(app)
         assert app._visible_items()[0] is _newest(app)
 
@@ -744,7 +744,7 @@ class TestFades:
         _feed(app, 3)
         _feed(app, 1)
         assert _thumb_for(app, _newest(app)).graphicsEffect() is not None
-        assert _thumb_for(app, app._history[0]).graphicsEffect() is None
+        assert _thumb_for(app, app._session.history[0]).graphicsEffect() is None
 
     def test_the_first_draw_fades_nothing(self, make_app):
         app = make_app()
@@ -758,6 +758,20 @@ class TestFades:
         app._render_grid()  # rebuilds every tile mid-fade
         effect = _thumb_for(app, _newest(app)).graphicsEffect()
         assert effect is not None and effect.opacity() > 0
+
+    def test_a_finished_fade_removes_its_effect(self, make_app):
+        """A tile that kept its effect didn't move when the grid scrolled."""
+        import time
+        app = make_app()
+        _feed(app, 2)
+        _feed(app, 1)
+        tile = _thumb_for(app, _newest(app))
+        assert tile.graphicsEffect() is not None
+        end = time.monotonic() + FADE_S + 0.2
+        while time.monotonic() < end:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert tile.graphicsEffect() is None
 
     def test_a_fade_is_over_after_its_time(self, make_app):
         app = make_app()
@@ -786,7 +800,7 @@ class TestStripTiles:
 
     def test_a_leaving_tile_fades_out_of_the_layout(self, make_app):
         app = self._held(make_app)
-        oldest = app._live_display.strip_frames(app._history)[-1]
+        oldest = app._live_display.strip_frames(app._session.history)[-1]
         thumb = app._live_strip._thumb_by_frame[oldest.frame_id]
         _press(app, Qt.Key.Key_Escape)
         app._catch_up_step()
@@ -863,12 +877,12 @@ class TestDragSelect:
 
     def test_dragging_a_missed_ad_sets_its_frames(self, make_app):
         app = _ad_over_app(make_app)
-        start, end = app._missed_ad.bounds(app._history)
+        start, end = app._session.missed_ad.bounds(app._session.history)
         index_of = {f.frame_id: i for i, f in enumerate(app._visible_items())}
         thumbs = {w.result.frame_id: w for w in app._grid_children if isinstance(w, FrameThumb)}
-        app._on_thumb_clicked(index_of[app._history[end].frame_id])
-        app._tiles.dragged(_centre(thumbs[app._history[start + 2].frame_id]))
-        assert app._missed_ad.bounds(app._history) == (start + 2, end)
+        app._on_thumb_clicked(index_of[app._session.history[end].frame_id])
+        app._tiles.dragged(_centre(thumbs[app._session.history[start + 2].frame_id]))
+        assert app._session.missed_ad.bounds(app._session.history) == (start + 2, end)
         assert app._sel.selected == _range_ids(app)
 
 
@@ -898,7 +912,7 @@ class TestDragSurvivesNewFrames:
     def test_monitoring_and_the_strip_carry_on(self, make_app, monkeypatch):
         app, _ = self._pressed(make_app, monkeypatch)
         _feed(app, 2)
-        assert app._live_frame_count == 14
+        assert app._session.frame_count == 14
         assert "2 new frames" in app._live_strip.count_label.text()
 
     def test_release_catches_the_grid_up(self, make_app, monkeypatch):
@@ -965,7 +979,7 @@ class TestReviewHookup:
 
     def test_a_relabel_in_monitor_reloads_an_open_review(self, make_app):
         app = make_app()
-        app._pipeline.store = app._store  # one database, as in the real app
+        app._session.pipeline.store = app._store  # one database, as in the real app
         app._open_review()
         _feed(app, 2)
         app._on_thumb_clicked(0)

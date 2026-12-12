@@ -15,7 +15,6 @@ import os
 import signal
 import sys
 import time
-from collections import deque
 from typing import Callable, Optional
 
 from PyQt6.QtCore import (
@@ -38,21 +37,20 @@ from PyQt6.QtWidgets import (
 )
 
 from hush.app_icon import app_icon
-from hush.corrections import MissedAdRange, frames_for_seconds, last_mute_episode
-from hush.frame_pipeline import CorrectionRecord, FramePipeline, FrameResult, load_model
+from hush.frame_pipeline import FramePipeline, FrameResult, load_model
 from hush.grid_widgets import (
     CELL_H, CELL_W, FADE_S, GRID_MARGIN, THUMB_SIZE, FrameThumb, PlaceholderThumb,
     TileInteraction, ZoomWindow, fade, prediction_color, show_selection, thumbnail,
 )
 from hush.label_store import LabelStore, read_setting
+from hush.monitor_session import MonitorSession
 from hush.review_window import ReviewWindow
 from hush.live_display import LiveDisplay
 from hush.monitor_bar import (
     CANCEL_OVERRIDE_BUTTON_TEXT, MISSED_AD_BUTTON_TEXT, RETRAIN_BUTTON_TEXT,
-    WRONG_MUTE_BUTTON_TEXT, ButtonSpec, Flow, MonitorState, bar_spec, can_start_missed_ad,
-    header_status, plural,
+    WRONG_MUTE_BUTTON_TEXT, ButtonSpec, Flow, MonitorState, bar_spec, header_status, plural,
 )
-from hush.mute_fsm import HoldStats, MuteMode
+from hush.mute_fsm import MuteMode
 from hush.selection import SelectionManager
 from hush.remote_server import (
     CMD_MISSED_AD_CANCEL, CMD_MISSED_AD_END, CMD_MISSED_AD_MARK, CMD_MISSED_AD_NUDGE,
@@ -90,14 +88,6 @@ HISTORY_SIZE = 150        # frames kept (5 min at 2 s); the phone shows all of t
 LIVE_DISPLAY_SIZE = 40    # newest frames shown in the desktop grid
 REMOTE_STATUS_NOT_MONITORING = "NOT MONITORING"
 RETRAIN_NOTES = "Retrained from Hush's Retrain button"
-# After a Wrong mute, stay unmuted until this much content in a row. Wrong
-# mutes now come almost only from athlete bios, where the prediction flaps,
-# and a bio usually cuts back to the game, not to an ad. So holding too long
-# rarely costs anything (Missed ad covers it), while too short means
-# another wrong mute.
-WRONG_MUTE_HOLD_S = 30
-# Wrong mute stays available this long after Hush unmutes on its own.
-WRONG_MUTE_GRACE_S = 5
 MISSED_AD_CONTEXT_FRAMES = 4  # shown before a missed ad's start when the grid holds still
 TRAIN_STAGE_TEXT = {"extracting": "extracting features", "training": "cross-validating"}
 SLIDE_DURATION_MS = 300
@@ -107,6 +97,7 @@ CATCH_UP_DURATION_MS = 1000
 CATCH_UP_MAX_STEPS = 12
 SELECT_HINT = "Click, shift-click or drag to select, \u2318-click to add or remove"
 LEAVING_THUMB_NAME = "leaving"  # a strip tile fading out
+HEADER_INFO_FONT_PT = 15  # the line beside the status: last prediction and streaks
 DEFAULT_MONITOR_INTERVAL = 2.0
 DEFAULT_BULK_INTERVAL = 7
 
@@ -141,15 +132,6 @@ def _apply_button_spec(button: QPushButton, spec: ButtonSpec):
     button.setToolTip(spec.tooltip)
     button.setVisible(spec.visible)
     button.setEnabled(spec.enabled)
-
-
-def _signed(n: Optional[int]) -> str:
-    return "?" if n is None else f"{n:+d}"
-
-
-def _mute_frame_id(episode: list[FrameResult]) -> str:
-    """Identifies a mute episode by the frame where Hush muted."""
-    return next(r.frame_id for r in episode if r.fsm_action == "mute")
 
 
 class LiveStrip(QWidget):
@@ -252,8 +234,6 @@ class HushApp(QMainWindow):
         self._sel = SelectionManager(on_change=self._on_selection_changed)
 
         # ── Live mode state ──────────────────────────────────────────────
-        self._history: deque[FrameResult] = deque(maxlen=args.history_size)
-        self._live_frame_count: int = 0  # never capped; drives placeholder phase
         self._live_display = LiveDisplay(LIVE_DISPLAY_SIZE)
         self._catch_up_timer = QTimer(self)
         self._catch_up_timer.timeout.connect(self._catch_up_step)
@@ -262,17 +242,10 @@ class HushApp(QMainWindow):
         # each fade's start time is kept to resume it on the new tile.
         self._fade_started: dict[str, float] = {}
         self._grid_shown_ids: Optional[set[str]] = None  # None: next draw fades nothing
-        self._pipeline: Optional[FramePipeline] = None
         self._model_name: str = ""
-        self._pending_user_unmuted = False
-        self._pending_user_muted = False
 
         # ── Phone remote state ───────────────────────────────────────────
         self._remote: Optional[RemoteServer] = None
-        self._last_correction: Optional[CorrectionRecord] = None  # undo target
-        self._corrected_mute_id: Optional[str] = None  # last episode Wrong mute fixed
-        self._missed_ad: Optional[MissedAdRange] = None
-        self._missed_ad_muted = False  # did the open missed-ad range mute the tab?
         self._scroll_to_missed_ad_start = False  # once, when the grid holds a finished ad
         self._train_worker: Optional[TrainWorker] = None
         self._training = RemoteTraining()
@@ -316,6 +289,10 @@ class HushApp(QMainWindow):
                 on_connection_change=lambda c: self._bridge.connection_changed.emit(c),
             )
 
+        # Monitoring and corrections; the window draws around it.
+        self._session = MonitorSession(self._server, interval_s=lambda: self.args.interval,
+                                       history_size=args.history_size)
+
         # Override CLI arg defaults with any persisted settings
         self._load_persisted_settings()
 
@@ -328,7 +305,7 @@ class HushApp(QMainWindow):
 
         # If no model is available, open into Bulk Capture mode so the user
         # can start collecting training data immediately.
-        if not self._pipeline:
+        if not self._session.pipeline:
             self._mode = MODE_BULK
             self._update_mode_buttons()
             self._bulk_controls.setVisible(True)
@@ -363,7 +340,7 @@ class HushApp(QMainWindow):
         header_layout.addWidget(self._status_label)
 
         self._info_label = QLabel("")
-        self._info_label.setFont(QFont("Helvetica", 11))
+        self._info_label.setFont(QFont("Helvetica", HEADER_INFO_FONT_PT))
         self._info_label.setStyleSheet("color: #95a5a6;")
         header_layout.addWidget(self._info_label, stretch=1)
 
@@ -440,10 +417,10 @@ class HushApp(QMainWindow):
             MISSED_AD_BUTTON_TEXT, "#c0392b", self._on_flow_button)
         lc_layout.addWidget(self._missed_ad_btn)
         self._wrong_mute_btn = self._control_button(
-            WRONG_MUTE_BUTTON_TEXT, "#27ae60", lambda: self._run_correction(self._fix_wrong_mute))
+            WRONG_MUTE_BUTTON_TEXT, "#27ae60", lambda: self._run_correction(self._session.fix_wrong_mute))
         lc_layout.addWidget(self._wrong_mute_btn)
         self._cancel_override_btn = self._control_button(
-            CANCEL_OVERRIDE_BUTTON_TEXT, "#2980b9", lambda: self._run_correction(self._cancel_override))
+            CANCEL_OVERRIDE_BUTTON_TEXT, "#2980b9", lambda: self._run_correction(self._session.cancel_override))
         lc_layout.addWidget(self._cancel_override_btn)
         self._escape_btn = self._control_button("", "#34495e", self._on_escape)
         lc_layout.addWidget(self._escape_btn)
@@ -596,12 +573,12 @@ class HushApp(QMainWindow):
         key = event.text().lower()
         label_map = {"a": "ad", "c": "content", "n": "neither", "x": "ignore"}
 
-        if key in label_map and self._mode == MODE_LIVE and self._missed_ad is not None:
+        if key in label_map and self._mode == MODE_LIVE and self._session.missed_ad is not None:
             self._on_label_key_while_bracketing(label_map[key])
         elif key in label_map and self._sel.count() > 0:
             self._relabel_selected(label_map[key])
         elif key == "w" and self._mode == MODE_LIVE:
-            self._run_correction(self._fix_wrong_mute)
+            self._run_correction(self._session.fix_wrong_mute)
         elif key == "m" and self._mode == MODE_LIVE:
             self._on_missed_ad_key()
         elif key == "z":
@@ -616,8 +593,8 @@ class HushApp(QMainWindow):
 
     def _on_escape(self):
         """Esc or the Cancel / Resume button: drop a missed ad, clear the selection."""
-        if self._mode == MODE_LIVE and self._missed_ad is not None:
-            self._run_correction(self._cancel_missed_ad)
+        if self._mode == MODE_LIVE and self._session.missed_ad is not None:
+            self._run_correction(self._session.cancel_missed_ad)
         self._sel.clear()
         self._render_grid()
 
@@ -625,10 +602,10 @@ class HushApp(QMainWindow):
         """A marks the missed ad; any other label relabels the selection, then
         abandons the range."""
         if label == "ad":
-            self._run_correction(self._mark_missed_ad)
+            self._run_correction(self._session.mark_missed_ad)
         else:
             self._relabel_selected(label)
-            self._run_correction(self._cancel_missed_ad)
+            self._run_correction(self._session.cancel_missed_ad)
 
     def _select_all_visible(self):
         keys = self._visible_keys()
@@ -677,7 +654,7 @@ class HushApp(QMainWindow):
         self._sel.clear()
         self._prev_n_placeholders = -1
         self._grid_shown_ids = None
-        self._live_frame_count = len(self._history)  # sync phase with existing history
+        self._session.frame_count = len(self._session.history)  # sync phase with existing history
         self._update_mode_buttons()
         self._bulk_controls.setVisible(False)
         self._update_legend()
@@ -689,7 +666,7 @@ class HushApp(QMainWindow):
         self._load_model(model_path)
 
         # Tell extension to start monitoring
-        if self._server.extension.connected and self._pipeline:
+        if self._server.extension.connected and self._session.pipeline:
             self._server.set_mode("active", interval_sec=self.args.interval)
 
         self._render_grid()
@@ -699,28 +676,12 @@ class HushApp(QMainWindow):
         self._update_status()
 
     def _teardown_live(self):
-        """Clean up live monitor state (FSM, history, temp files)."""
-        if self._pipeline:
-            if self._pipeline.fsm.muted or self._missed_ad_muted:
-                # The FSM is being discarded; don't leave the tab muted with
-                # nothing tracking it.
-                logger.info("Unmuting before discarding muted monitor state")
-                self._server.unmute()
-            for result in self._history:
-                self._pipeline.delete_temp_file(result)
-            self._pipeline.cleanup()
-            self._pipeline = None
-        self._history.clear()
+        """Discard the monitor (model, history, temp files) and what the grid shows of it."""
+        self._session.reset()
         self._sel.clear()
         self._catch_up_timer.stop()
         self._live_display.finish_catching_up()
         self._grid_shown_ids = None
-        self._pending_user_unmuted = False
-        self._pending_user_muted = False
-        self._last_correction = None
-        self._corrected_mute_id = None
-        self._missed_ad = None
-        self._missed_ad_muted = False
 
     # ── Model loading ─────────────────────────────────────────────────────────
 
@@ -755,13 +716,13 @@ class HushApp(QMainWindow):
         what makes swapping models mid-stream safe. Otherwise the live state
         is torn down and a fresh pipeline is built.
         """
-        if self._pipeline and self._pipeline.can_swap(bundle):
-            self._pipeline.swap_classifier(bundle)
+        if self._session.pipeline and self._session.pipeline.can_swap(bundle):
+            self._session.pipeline.swap_classifier(bundle)
             logger.info("Swapped classifier in place: %s", model_path)
             return
 
         self._teardown_live()
-        self._pipeline = FramePipeline(
+        self._session.pipeline = FramePipeline(
             bundle=bundle,
             store=self._store,
             screenshot_dir=self.args.screenshot_dir,
@@ -824,8 +785,8 @@ class HushApp(QMainWindow):
             self._load_model(new_model)
 
         self.args.interval = float(settings.get(KEY_LIVE_INTERVAL, self.args.interval))
-        if (self._mode == MODE_LIVE and self._pipeline
-                and not self._pipeline.fsm.paused):
+        if (self._mode == MODE_LIVE and self._session.pipeline
+                and not self._session.pipeline.fsm.paused):
             self._server.set_mode("active", interval_sec=self.args.interval)
 
         self.args.bulk_interval = int(settings.get(KEY_BULK_INTERVAL, self.args.bulk_interval))
@@ -833,9 +794,9 @@ class HushApp(QMainWindow):
 
         self.args.mute_delay = int(settings.get(KEY_MUTE_DELAY, self.args.mute_delay))
         self.args.unmute_delay = int(settings.get(KEY_UNMUTE_DELAY, self.args.unmute_delay))
-        if self._pipeline:
-            self._pipeline.fsm.mute_delay = self.args.mute_delay
-            self._pipeline.fsm.unmute_delay = self.args.unmute_delay
+        if self._session.pipeline:
+            self._session.pipeline.fsm.mute_delay = self.args.mute_delay
+            self._session.pipeline.fsm.unmute_delay = self.args.unmute_delay
 
         self._set_screenshot_dir(settings.get(KEY_SCREENSHOT_DIR, self.args.screenshot_dir))
 
@@ -861,13 +822,13 @@ class HushApp(QMainWindow):
             self._toggle_capture_bulk()
 
     def _toggle_pause_live(self):
-        if not self._pipeline:
+        if not self._session.pipeline:
             return
-        if self._pipeline.fsm.paused:
-            self._pipeline.fsm.resume()
+        if self._session.pipeline.fsm.paused:
+            self._session.pipeline.fsm.resume()
             self._server.set_mode("active", interval_sec=self.args.interval)
         else:
-            self._pipeline.fsm.pause()
+            self._session.pipeline.fsm.pause()
             self._server.set_mode("idle")
         self._update_status()
 
@@ -901,50 +862,17 @@ class HushApp(QMainWindow):
             self._on_frame_bulk(frame_data)
 
     def _on_frame_live(self, frame_data: FrameData):
-        if not self._pipeline:
-            logger.warning("Frame received but no model loaded — dropping")
+        processed = self._session.process_frame(frame_data.image_bytes, frame_data.timestamp)
+        if processed is None:
             return
-        if self._pipeline.fsm.paused:
-            return
-
-        hold = self._pipeline.fsm.hold
-        result = self._pipeline.process_frame(
-            image_bytes=frame_data.image_bytes,
-            timestamp=frame_data.timestamp,
-            user_unmuted=self._pending_user_unmuted,
-            user_muted=self._pending_user_muted,
-        )
-        self._pending_user_unmuted = False
-        self._pending_user_muted = False
-        if hold is not None and self._pipeline.fsm.hold is not hold:
-            self._log_hold_end(hold)
-
-        # Evict oldest frame if needed
-        if len(self._history) == self._history.maxlen:
-            old = self._history[0]
+        old = processed.evicted
+        if old is not None:
             if self._live_display.must_thaw_before_evicting(old):
-                logger.info("Display paused too long: a shown frame is aging out; "
+                logger.info("Display paused too long: a shown frame aged out; "
                             "clearing the selection and resuming")
                 self._sel.clear()  # thaws the display
             self._sel.deselect(old.frame_id)
-            self._pipeline.delete_temp_file(old)
-
-        self._history.append(result)
-        self._live_frame_count += 1
-
-        logger.info(
-            "Frame #%d: pred=%s  P(ad)=%.1f%%  uncertain=%s  fsm_action=%s",
-            self._live_frame_count, result.pred_label, result.prob_ad * 100,
-            result.uncertain, result.fsm_action,
-        )
-
-        # Act on FSM decision
-        if result.fsm_action == "mute":
-            self._server.mute()
-        elif result.fsm_action == "unmute":
-            self._server.unmute()
-
-        if self._missed_ad_playing():
+        if self._session.missed_ad_playing:
             self._select_missed_ad()  # the new frame joins the range
         self._render_grid()
         self._update_status()
@@ -991,21 +919,17 @@ class HushApp(QMainWindow):
         self._update_status()
 
     def _on_override(self, muted: bool):
-        if muted:
-            self._pending_user_muted = True
-        else:
-            self._pending_user_unmuted = True
+        self._session.manual_mute_changed(muted)
 
     def _on_connection_changed(self, connected: bool):
         logger.info("Extension %s", "connected" if connected else "disconnected")
-        if connected and self._mode == MODE_LIVE and self._pipeline:
+        if connected and self._mode == MODE_LIVE and self._session.pipeline:
             logger.info(
                 "Telling extension to capture every %.1fs", self.args.interval
             )
             self._server.set_mode("active", interval_sec=self.args.interval)
         elif not connected:
-            self._pending_user_unmuted = False
-            self._pending_user_muted = False
+            self._session.connection_lost()
             if self._bulk_capturing:
                 self._bulk_capturing = False
         self._update_status()
@@ -1014,7 +938,7 @@ class HushApp(QMainWindow):
 
     def _live_display_items(self) -> list[FrameResult]:
         """Newest-first frames for the desktop grid (frozen while selecting)."""
-        return self._live_display.visible(self._history)
+        return self._live_display.visible(self._session.history)
 
     def _sel_key(self, result: FrameResult) -> str:
         """Selection key for a frame.
@@ -1036,20 +960,20 @@ class HushApp(QMainWindow):
         is over the grid holds still with the whole range in view.
         """
         hold = (self._mode == MODE_LIVE and self._sel.count() > 0
-                and not self._missed_ad_playing())
+                and not self._session.missed_ad_playing)
         if hold and not self._live_display.frozen:
-            self._live_display.freeze(self._history, self._live_frame_count,
+            self._live_display.freeze(self._session.history, self._session.frame_count,
                                       at_least=self._frames_to_hold())
-            if self._missed_ad is not None:
+            if self._session.missed_ad is not None:
                 self._select_missed_ad()  # now that its older frames are on screen
                 self._scroll_to_missed_ad_start = True
         elif not hold and self._live_display.frozen:
-            self._live_display.thaw(self._history)
+            self._live_display.thaw(self._session.history)
             self._start_catch_up()
 
     def _start_catch_up(self):
         """Move the frames that arrived while the grid was held into it, a few at a time."""
-        waiting = len(self._live_display.new_frames(self._history))
+        waiting = len(self._live_display.new_frames(self._session.history))
         if not self._live_display.catching_up or waiting == 0:
             return
         steps = min(waiting, CATCH_UP_MAX_STEPS)
@@ -1058,7 +982,7 @@ class HushApp(QMainWindow):
 
     def _catch_up_step(self):
         if self._mode == MODE_LIVE:
-            self._live_display.advance(self._history, self._catch_up_frames_per_step)
+            self._live_display.advance(self._session.history, self._catch_up_frames_per_step)
         else:
             self._live_display.finish_catching_up()
         if not self._live_display.catching_up:
@@ -1068,10 +992,10 @@ class HushApp(QMainWindow):
 
     def _frames_to_hold(self) -> int:
         """Enough of the newest frames to show the whole missed ad and a little before it."""
-        if self._missed_ad is None:
+        if self._session.missed_ad is None:
             return 0
-        start, _ = self._missed_ad.bounds(self._history)
-        return len(self._history) - start + MISSED_AD_CONTEXT_FRAMES
+        start, _ = self._session.missed_ad.bounds(self._session.history)
+        return len(self._session.history) - start + MISSED_AD_CONTEXT_FRAMES
 
     def _update_live_controls(self):
         """Show the Monitor controls bar and keep it in step with the app (see monitor_bar)."""
@@ -1092,48 +1016,40 @@ class HushApp(QMainWindow):
         self._paused_label.setText(spec.notice or "")
         waiting = self._live_display.frozen or self._live_display.catching_up
         self._live_strip.show_frames(
-            self._live_display.strip_frames(self._history) if waiting else None)
+            self._live_display.strip_frames(self._session.history) if waiting else None)
 
     def _monitor_state(self) -> MonitorState:
         """Everything the bar and the header depend on, at this moment."""
-        fsm = self._pipeline.fsm if self._pipeline else None
-        rng = self._missed_ad
-        if rng is None:
-            flow = Flow.NONE
-        else:
-            flow = Flow.AD_PLAYING if rng.is_open else Flow.AD_OVER
+        fsm = self._session.pipeline.fsm if self._session.pipeline else None
+        rng = self._session.missed_ad
         return MonitorState(
             mute_mode=fsm.mode if fsm else MuteMode.UNMUTED,
-            flow=flow,
+            flow=self._session.flow,
             grid_held=self._live_display.frozen,
             paused=fsm is not None and fsm.paused,
             connected=self._server.extension.connected,
             monitoring=fsm is not None,
-            has_frames=bool(self._history),
-            wrong_mute_available=fsm is not None and self._fixable_mute_episode() is not None,
+            has_frames=bool(self._session.history),
+            wrong_mute_available=fsm is not None and self._session.fixable_mute_episode() is not None,
             training=self._training.state == TRAINING_RUNNING,
             override_seconds_left=(
                 round(fsm.override_frames_remaining() * self.args.interval) if fsm else 0),
-            missed_ad_frames=len(rng.frames(self._history)) if rng else 0,
+            missed_ad_frames=len(rng.frames(self._session.history)) if rng else 0,
         )
 
     def _on_flow_button(self):
         """The bar's first button: Missed ad, then Ad over, then Mark as ad."""
         if self._monitor_state().flow == Flow.AD_OVER:
-            self._run_correction(self._mark_missed_ad)
+            self._run_correction(self._session.mark_missed_ad)
         else:
             self._on_missed_ad_key()
 
     def _on_missed_ad_key(self):
         """M / the Missed ad button: start a range, or end the one that's playing."""
-        if self._missed_ad is None:
-            self._run_correction(self._start_missed_ad)
-        elif self._missed_ad_playing():
-            self._run_correction(self._end_missed_ad)
-
-    def _missed_ad_playing(self) -> bool:
-        """A missed-ad range whose end still follows the newest frame."""
-        return self._missed_ad is not None and self._missed_ad.is_open
+        if self._session.missed_ad is None:
+            self._run_correction(self._session.start_missed_ad)
+        elif self._session.missed_ad_playing:
+            self._run_correction(self._session.end_missed_ad)
 
     def _visible_keys(self) -> list[str]:
         """Return ordered list of selection keys for currently visible items."""
@@ -1174,7 +1090,7 @@ class HushApp(QMainWindow):
         sideways. A new placeholder row (with slide-down animation) is created
         only when the previous row is completely full.
         """
-        if not self._pipeline:
+        if not self._session.pipeline:
             msg = QLabel(
                 "No model loaded.\n\n"
                 "Go to Training Data, capture at least a hundred frames of each "
@@ -1204,7 +1120,7 @@ class HushApp(QMainWindow):
         n = len(items)
         # Held, the layout stays as it was when it froze, so no frame moves
         # under the pointer; catching up, it follows the frames shown so far.
-        frame_count = self._live_display.layout_frame_count(self._live_frame_count, self._history)
+        frame_count = self._live_display.layout_frame_count(self._session.frame_count, self._session.history)
         if n == 0:
             n_placeholders = n_cols
         else:
@@ -1288,9 +1204,9 @@ class HushApp(QMainWindow):
 
     def _show_missed_ad_start(self):
         """Scroll the held grid so a long missed ad's start (its oldest frame) is in view."""
-        if self._missed_ad is None:
+        if self._session.missed_ad is None:
             return
-        start_id = self._missed_ad.frames(self._history)[0].frame_id
+        start_id = self._session.missed_ad.frames(self._session.history)[0].frame_id
         for widget in self._grid_children:
             if isinstance(widget, FrameThumb) and widget.result.frame_id == start_id:
                 self._scroll_area.ensureWidgetVisible(widget)
@@ -1302,7 +1218,7 @@ class HushApp(QMainWindow):
         Uses _bulk_capture_items (session-local append-only list) instead of
         the full DB so that existing thumbnails never shift when a new frame
         arrives. Items are reversed for display (newest first, closest to
-        placeholders) — identical to live mode's reversed(self._history).
+        placeholders) — identical to live mode's reversed(self._session.history).
         """
         grid_width = max(self._scroll_area.viewport().width(), 600)
         n_cols = max(1, (grid_width - GRID_MARGIN * 2) // CELL_W)
@@ -1371,7 +1287,7 @@ class HushApp(QMainWindow):
 
     def _on_thumb_clicked(self, idx: int, shift: bool = False, toggle: bool = False):
         """A press on a tile: click, shift-click or ⌘-click (see SelectionManager)."""
-        in_missed_ad = self._mode == MODE_LIVE and self._missed_ad is not None
+        in_missed_ad = self._mode == MODE_LIVE and self._session.missed_ad is not None
         # A missed ad is one unbroken block, so ⌘ acts like a plain click there.
         self._sel.click(idx, self._visible_keys(), shift=shift,
                         toggle=toggle and not in_missed_ad)
@@ -1383,7 +1299,7 @@ class HushApp(QMainWindow):
         self._after_user_selection()
 
     def _after_user_selection(self):
-        if self._mode == MODE_LIVE and self._missed_ad is not None:
+        if self._mode == MODE_LIVE and self._session.missed_ad is not None:
             self._missed_ad_follows_selection()
         # In place, not a rebuild: a drag needs the pressed tile to stay alive.
         show_selection(self._grid_children, lambda r: self._sel.is_selected(self._sel_key(r)))
@@ -1391,9 +1307,9 @@ class HushApp(QMainWindow):
 
     def _missed_ad_follows_selection(self):
         """The selection is the missed ad: its oldest and newest frames are the range's ends."""
-        ids = [r.frame_id for r in self._history if r.frame_id in self._sel.selected]
+        ids = [r.frame_id for r in self._session.history if r.frame_id in self._sel.selected]
         if ids:
-            self._missed_ad.set_frames(self._history, ids[0], ids[-1])
+            self._session.missed_ad.set_frames(self._session.history, ids[0], ids[-1])
         self._select_missed_ad(anchor_at_newest=False)
 
     def _select_missed_ad(self, anchor_at_newest: bool = True):
@@ -1403,7 +1319,7 @@ class HushApp(QMainWindow):
         so one shift-click on the true first frame fixes the start.
         """
         shown = set(self._visible_keys())
-        ids = [f.frame_id for f in self._missed_ad.frames(self._history) if f.frame_id in shown]
+        ids = [f.frame_id for f in self._session.missed_ad.frames(self._session.history) if f.frame_id in shown]
         self._sel.replace(ids)
         if anchor_at_newest and ids:
             self._sel.set_anchor(ids[-1])
@@ -1419,11 +1335,11 @@ class HushApp(QMainWindow):
 
     def _relabel_selected_live(self, label: str):
         """Relabel selected frames in Live mode — save to screenshots/ and DB."""
-        if not self._pipeline:
+        if not self._session.pipeline:
             return
         selected = self._sel.selected
-        frames = [r for r in self._history if r.frame_id in selected]
-        self._last_correction = self._pipeline.relabel_frames(frames, label)
+        frames = [r for r in self._session.history if r.frame_id in selected]
+        self._session.relabel_frames(frames, label)
         self.training_data_changed.emit()
         self._sel.clear()  # labeling is done with these frames: the grid catches up
         self._render_grid()
@@ -1432,7 +1348,7 @@ class HushApp(QMainWindow):
     def _undo(self):
         """Undo the last correction (Ctrl+Z); Review has its own undo."""
         if self._mode == MODE_LIVE:
-            self._run_correction(self._undo_correction)
+            self._run_correction(self._session.undo_correction)
 
     # ── Zoom ──────────────────────────────────────────────────────────────────
 
@@ -1468,8 +1384,8 @@ class HushApp(QMainWindow):
             return
         item = items[idx]
 
-        if self._mode == MODE_LIVE and self._pipeline:
-            self._pipeline.relabel_frames([item], label)
+        if self._mode == MODE_LIVE and self._session.pipeline:
+            self._session.pipeline.relabel_frames([item], label)
             self.training_data_changed.emit()
         self._render_grid()
 
@@ -1529,26 +1445,26 @@ class HushApp(QMainWindow):
         self._remote.publish(RemoteSnapshot.from_monitor(
             status=status,
             status_text=status_text,
-            history=self._history,
-            last_correction=self._last_correction,
-            can_fix_mute=self._fixable_mute_episode() is not None,
-            can_start_missed_ad=self._can_start_missed_ad(),
-            missed_ad=self._missed_ad,
+            history=self._session.history,
+            last_correction=self._session.last_correction,
+            can_fix_mute=self._session.fixable_mute_episode() is not None,
+            can_start_missed_ad=self._session.can_start_missed_ad(),
+            missed_ad=self._session.missed_ad,
             interval_s=self.args.interval,
             training=self._training,
         ))
 
     def _on_remote_command(self, name: str, args: dict):
         handlers = {
-            CMD_WRONG_MUTE: self._fix_wrong_mute,
-            CMD_UNDO: self._undo_correction,
+            CMD_WRONG_MUTE: self._session.fix_wrong_mute,
+            CMD_UNDO: self._session.undo_correction,
             CMD_PAUSE: self._toggle_pause_live,
-            CMD_RELABEL: self._relabel_frame_by_id,
-            CMD_MISSED_AD_START: self._start_missed_ad,
-            CMD_MISSED_AD_END: self._end_missed_ad,
-            CMD_MISSED_AD_NUDGE: self._nudge_missed_ad,
-            CMD_MISSED_AD_MARK: self._mark_missed_ad,
-            CMD_MISSED_AD_CANCEL: self._cancel_missed_ad,
+            CMD_RELABEL: self._session.relabel_frame_by_id,
+            CMD_MISSED_AD_START: self._session.start_missed_ad,
+            CMD_MISSED_AD_END: self._session.end_missed_ad,
+            CMD_MISSED_AD_NUDGE: self._session.nudge_missed_ad,
+            CMD_MISSED_AD_MARK: self._session.mark_missed_ad,
+            CMD_MISSED_AD_CANCEL: self._session.cancel_missed_ad,
             CMD_RETRAIN: self._retrain,
         }
         handler = handlers.get(name)
@@ -1564,13 +1480,13 @@ class HushApp(QMainWindow):
         Afterwards the grid, the desktop status and the phone all refresh.
         Returns whether the action ran.
         """
-        if self._mode != MODE_LIVE or not self._pipeline:
+        if self._mode != MODE_LIVE or not self._session.pipeline:
             logger.info("Ignoring %s: not monitoring", getattr(action, "__name__", action))
             return False
-        had_missed_ad = self._missed_ad is not None
+        had_missed_ad = self._session.missed_ad is not None
         action(**args)
         self.training_data_changed.emit()  # most corrections write labels
-        if self._missed_ad is not None:
+        if self._session.missed_ad is not None:
             self._select_missed_ad()  # the desktop mirrors the range, whoever moved it
         elif had_missed_ad:
             self._sel.clear()  # marked or cancelled, here or on the phone
@@ -1578,140 +1494,6 @@ class HushApp(QMainWindow):
         self._render_grid()
         self._update_status()
         return True
-
-    def _fixable_mute_episode(self) -> Optional[list[FrameResult]]:
-        """The mute Wrong mute would fix: the last one, uncorrected, and still current.
-
-        Current means Hush is still muted, or unmuted on its own less than
-        WRONG_MUTE_GRACE_S ago. Wrong mute's job is to bring the sound back
-        and label the mute in one go; once the sound is back, selecting the
-        frames and pressing C does the labeling just as well.
-        """
-        episode = last_mute_episode(self._history)
-        if episode is None or _mute_frame_id(episode) == self._corrected_mute_id:
-            return None
-        frames_after = next(i for i, f in enumerate(reversed(self._history)) if f is episode[-1])
-        # The first frame after the episode is the one that unmuted.
-        if frames_after and (frames_after - 1) * self.args.interval >= WRONG_MUTE_GRACE_S:
-            return None
-        return episode
-
-    def _fix_wrong_mute(self):
-        episode = self._fixable_mute_episode()
-        if episode is None:
-            logger.info("Wrong mute: no uncorrected mute episode in history")
-            return
-        if self._pipeline.fsm.muted:
-            self._server.unmute()
-        # Even if Hush has unmuted on its own since: it misread the screen,
-        # so it stays wary until the content is steady.
-        content_run = frames_for_seconds(WRONG_MUTE_HOLD_S, self.args.interval)
-        self._pipeline.fsm.hold_unmuted(content_run)
-        logger.info("Wrong mute: override until %d content frames in a row (%d s)",
-                    content_run, WRONG_MUTE_HOLD_S)
-        self._last_correction = self._pipeline.relabel_frames(episode, "content")
-        self._corrected_mute_id = _mute_frame_id(episode)
-        logger.info(
-            "Wrong mute: marked %d frames as content (%s to %s)",
-            len(episode), episode[0].captured_at, episode[-1].captured_at,
-        )
-
-    def _cancel_override(self):
-        """Cancel override: end an unmuted override now, whatever started it."""
-        fsm = self._pipeline.fsm
-        hold = fsm.hold
-        fsm.cancel_override()
-        if hold is not None:
-            self._log_hold_end(hold)
-        else:
-            logger.info("Override cancelled by the user")
-
-    def _log_hold_end(self, hold: HoldStats):
-        """Evidence for tuning WRONG_MUTE_HOLD_S: how long holds last, and what they rode out."""
-        logger.info(
-            "Wrong-mute override ended by %s after %d frames (%.0f s): longest content run %d "
-            "of %d needed, longest ad run ignored %d",
-            hold.ended_by, hold.frames, hold.frames * self.args.interval,
-            hold.longest_content_run, hold.content_run, hold.longest_ad_run,
-        )
-
-    def _undo_correction(self):
-        if self._last_correction is None:
-            logger.info("Undo: nothing to undo")
-            return
-        self._pipeline.undo_correction(self._last_correction)
-        logger.info("Undo: restored %d frames", len(self._last_correction.frames))
-        self._last_correction = None
-        self._corrected_mute_id = None  # let Wrong mute be used again
-
-    def _relabel_frame_by_id(self, frame_id: str, label: str):
-        result = next((r for r in self._history if r.frame_id == frame_id), None)
-        if result is None:
-            logger.info("Relabel: frame %s is no longer in history", frame_id)
-            return
-        self._last_correction = self._pipeline.relabel_frames([result], label)
-
-    # ── Missed ad ─────────────────────────────────────────────────────────────
-
-    def _can_start_missed_ad(self) -> bool:
-        return can_start_missed_ad(self._monitor_state())
-
-    def _start_missed_ad(self):
-        if not self._can_start_missed_ad():
-            logger.info("Missed ad: not started (one is open, no frames, or Hush has muted)")
-            return
-        self._missed_ad = MissedAdRange(self._history, self.args.interval)
-        # Same path as a manual mute in the browser: the FSM holds the mute
-        # until it's manually unmuted.
-        self._missed_ad_muted = True
-        self._server.mute()
-        self._pending_user_muted = True
-        start, end = self._missed_ad.bounds(self._history)
-        logger.info("Missed ad: range opened, start guessed by %s, %d frames back",
-                    self._missed_ad.guess_method, end - start)
-
-    def _end_missed_ad(self):
-        """The ad is over: fix the range's end if it's still moving, and unmute."""
-        if self._missed_ad is None:
-            return
-        self._missed_ad.close(self._history)  # no-op once the end is pinned
-        self._unmute_after_missed_ad()        # no-op unless Missed ad muted
-
-    def _nudge_missed_ad(self, edge: str, delta: int):
-        if self._missed_ad is not None:
-            self._missed_ad.nudge(self._history, edge, delta)
-
-    def _mark_missed_ad(self):
-        if self._missed_ad is None:
-            return
-        rng = self._missed_ad
-        self._end_missed_ad()
-        frames = rng.frames(self._history)
-        self._last_correction = self._pipeline.relabel_frames(frames, "ad")
-        logger.info(
-            "Missed ad marked: %d frames; start guess=%s, moved %s frames",
-            len(frames), rng.guess_method, _signed(rng.start_moved_by(self._history)),
-        )
-        self._missed_ad = None
-
-    def _cancel_missed_ad(self):
-        if self._missed_ad is None:
-            return
-        self._unmute_after_missed_ad()
-        self._missed_ad = None
-        logger.info("Missed ad: range cancelled")
-
-    def _unmute_after_missed_ad(self):
-        """Undo the mute that Missed ad applied, through the manual-unmute path."""
-        if not self._missed_ad_muted:
-            return
-        self._missed_ad_muted = False
-        self._server.unmute()
-        if self._pending_user_muted:
-            # No frame arrived since the mute, so the FSM never saw it.
-            self._pending_user_muted = False
-        else:
-            self._pending_user_unmuted = True
 
     # ── Retrain ───────────────────────────────────────────────────────────────
 
@@ -1721,7 +1503,7 @@ class HushApp(QMainWindow):
             return
         worker = TrainWorker(
             self.args.db,
-            extractor_name=self._pipeline.extractor_name,
+            extractor_name=self._session.pipeline.extractor_name,
             model_out=default_model_path(self.args.models_dir),
             notes=RETRAIN_NOTES,
         )
@@ -1788,14 +1570,14 @@ class HushApp(QMainWindow):
         self._status_label.setStyleSheet(f"color: {color};")
 
         # Action button — disabled when there is no model
-        if not self._pipeline:
+        if not self._session.pipeline:
             self._action_btn.setText("\u23f8  Pause")
             self._action_btn.setEnabled(False)
             self._action_btn.setStyleSheet(
                 "QPushButton { background: #2c3e50; color: #95a5a6; "
                 "border: none; border-radius: 6px; padding: 6px 14px; }"
             )
-        elif self._pipeline.fsm.paused:
+        elif self._session.pipeline.fsm.paused:
             self._action_btn.setEnabled(True)
             self._action_btn.setText("\u25b6  Resume")
             self._action_btn.setStyleSheet(
@@ -1813,12 +1595,12 @@ class HushApp(QMainWindow):
             )
 
         # Info label
-        if self._pipeline and self._history:
-            last = list(self._history)[-1]
+        if self._session.pipeline and self._session.history:
+            last = list(self._session.history)[-1]
             self._info_label.setText(
                 f"last: {last.pred_label} ({last.prob_ad:.0%} ad)"
-                f"  \u00b7  ad streak: {self._pipeline.fsm.ad_streak}"
-                f"  \u00b7  ok streak: {self._pipeline.fsm.ok_streak}"
+                f"  \u00b7  ad streak: {self._session.pipeline.fsm.ad_streak}"
+                f"  \u00b7  ok streak: {self._session.pipeline.fsm.ok_streak}"
             )
         else:
             self._info_label.setText("")
@@ -1829,7 +1611,7 @@ class HushApp(QMainWindow):
         phone = self._remote_status_text()
         self._statusbar.showMessage(
             f"Extension: {conn}  \u00b7  "
-            f"Frames: {len(self._history)}  \u00b7  Model: {model}{phone}"
+            f"Frames: {len(self._session.history)}  \u00b7  Model: {model}{phone}"
             f"{self._correction_status_text()}"
         )
 
@@ -1838,10 +1620,10 @@ class HushApp(QMainWindow):
         parts = []
         if self._training.state != TRAINING_IDLE:
             parts.append(self._training.text)
-        if self._last_correction is not None:
-            n = len(self._last_correction.frames)
+        if self._session.last_correction is not None:
+            n = len(self._session.last_correction.frames)
             parts.append(f"Marked {plural(n, 'frame')} as "
-                         f"{self._last_correction.label} \u00b7 Ctrl+Z to undo")
+                         f"{self._session.last_correction.label} \u00b7 Ctrl+Z to undo")
         return "".join(f"  \u00b7  {p}" for p in parts)
 
     def _update_status_bulk(self):

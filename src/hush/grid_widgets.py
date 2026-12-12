@@ -8,6 +8,7 @@ from the prediction color).
 import os
 from typing import Callable, Iterable, Optional
 
+from PyQt6 import sip
 from PyQt6.QtCore import QAbstractAnimation, QPoint, QPropertyAnimation, Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QPixmap, QPixmapCache
 from PyQt6.QtWidgets import (
@@ -78,7 +79,12 @@ def thumbnail(path: str, width: int, height: int) -> QPixmap:
 
 
 def fade(widget: QWidget, start: float, end: float, seconds: float, on_done=None):
-    """Animate the widget's opacity from `start` to `end`."""
+    """Animate the widget's opacity from `start` to `end`.
+
+    A fade to fully opaque removes the effect when it's done: a widget that
+    keeps a graphics effect isn't moved when its scroll area scrolls, so a
+    faded-in tile would stay put while the rest of the grid moved.
+    """
     effect = QGraphicsOpacityEffect(widget)
     effect.setOpacity(start)
     widget.setGraphicsEffect(effect)
@@ -86,9 +92,16 @@ def fade(widget: QWidget, start: float, end: float, seconds: float, on_done=None
     animation.setDuration(max(1, round(seconds * 1000)))
     animation.setStartValue(start)
     animation.setEndValue(end)
+    if end >= 1.0:
+        animation.finished.connect(lambda: _drop_effect(widget))
     if on_done is not None:
         animation.finished.connect(on_done)
     animation.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+
+
+def _drop_effect(widget: QWidget):
+    if not sip.isdeleted(widget):  # a redraw may have replaced the tile meanwhile
+        widget.setGraphicsEffect(None)
 
 
 def status_tag(result: FrameResult) -> Optional[str]:

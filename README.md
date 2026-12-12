@@ -268,6 +268,7 @@ hush/
 │   ├── train_worker.py       Background training thread
 │   ├── model_browser.py      Model browser UI
 │   ├── mute_fsm.py           Mute state machine
+│   ├── monitor_session.py    Monitoring and corrections, shared by the desktop and the phone
 │   ├── grid_widgets.py       Frame tiles, the zoom view, click and drag handling
 │   ├── review_window.py      The Review window: browse and label saved frames
 │   ├── monitor_bar.py        What the Monitor bar and header show, from named states
@@ -288,6 +289,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-533 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+545 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.
