@@ -65,11 +65,6 @@ class MuteFSM:
     def override(self) -> bool:
         return self.mode in OVERRIDE_MODES
 
-    @property
-    def override_is_muted(self) -> bool:
-        """In an override that holds the tab muted until the user unmutes it."""
-        return self.mode == MuteMode.OVERRIDE_AFTER_MUTE
-
     def override_frames_remaining(self) -> int:
         """Content frames still needed to end an unmuted override (else 0)."""
         if self.mode not in UNMUTED_OVERRIDES:

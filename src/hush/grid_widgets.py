@@ -139,10 +139,7 @@ def prediction_color(result: FrameResult) -> str:
 
 
 class FrameThumb(QFrame):
-    """A single thumbnail in the grid. Works for both Live and Bulk modes.
-
-    For Live mode, displays classifier prediction and confidence.
-    For Bulk mode, displays the user-assigned label (or 'unlabeled').
+    """A single frame in a grid: the main window's or Review's.
 
     The tile's border and caption always show the prediction (or label).
     Selection is drawn separately: a blue ring and tint around the tile and a

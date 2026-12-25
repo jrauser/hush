@@ -60,15 +60,12 @@ class TestLabeling:
 
 
 class TestFilters:
-    def test_unlabeled_vs_labeled(self, store):
+    def test_get_labeled_skips_unlabeled(self, store):
         store.add_screenshot("img/a.jpg", "2026-01-01T00:00:00")
         store.add_screenshot("img/b.jpg", "2026-01-01T00:00:01")
         store.set_label("img/a.jpg", "ad")
 
-        unlabeled = store.get_unlabeled()
         labeled = store.get_labeled()
-        assert len(unlabeled) == 1
-        assert unlabeled[0]["filename"] == "img/b.jpg"
         assert len(labeled) == 1
         assert labeled[0]["filename"] == "img/a.jpg"
 

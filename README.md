@@ -62,6 +62,7 @@ Launch the app:
 - Let it run through a representative stretch of content — including both the
   material you want muted and the material you want unmuted. A few hundred
   frames of each is enough to start.
+- Turn **Bulk capture** off when you have enough.
 
 ### 4. Label your frames
 
@@ -79,9 +80,9 @@ so you can label while the app keeps capturing or monitoring. Set the filter to
 You can select multiple frames and label them at once: click one, then
 shift-click or drag to select a run; ⌘-click adds or removes single frames.
 Double-click a frame (or press `Z`) to see it full size; the arrow keys step
-through frames and the label keys work there too.
-Aim for at least a few
-hundred labeled frames across `ad` and `content` before training.
+through frames and the label keys work there too. `Ctrl+Z` undoes a label.
+`D` deletes the selected frames for good. Aim for at least a few hundred
+labeled frames across `ad` and `content` before training.
 
 Once you have a model, **Sort: Suspicious first** puts the frames the model
 most disagrees with at the top, to catch labeling mistakes. Each frame's
@@ -92,9 +93,10 @@ to include them.
 
 ### 5. Train a model
 
-Open **Window → Models** (⌘3) and click **Train Model**. Training runs cross-validation and reports
-accuracy, F1, and AUC. If the metrics look good (AUC > 0.95 is a reasonable
-bar), proceed. If not, label more frames — especially whatever the confusion
+Open **Window → Models** (⌘3) and click **Train Model**. Training runs
+cross-validation and reports accuracy, F1, and AUC. If the metrics look good
+(AUC > 0.95 is a reasonable bar), select the model and click **Use This
+Model**. If not, label more frames — especially whatever the confusion
 matrix shows the model is getting wrong.
 
 The first training run may take a few minutes; subsequent runs are faster
@@ -134,9 +136,10 @@ few seconds, tagged *saved* in the grid). Both switches are also in the
     below). It's off while Hush has muted, since then the ad wasn't missed.
   - **Wrong mute** (`W`) unmutes and marks the frames behind the last mute as
     content. It's available while Hush is muted and for 5 seconds after Hush
-    unmutes on its own; later, select the frames and press `C` instead. Hush then stays in OVERRIDE, unmuted, until it has seen 30
-    seconds of content in a row, so a segment where the prediction flips back
-    and forth, like an athlete bio, doesn't mute it again and again.
+    unmutes on its own; later, select the frames and press `C` instead. Hush
+    then stays in OVERRIDE, unmuted, until it has seen 30 seconds of content in
+    a row, so a segment where the prediction flips back and forth, like an
+    athlete bio, doesn't mute it again and again.
   - **Retrain**, on the right, trains a new model with your corrections and
     switches to it.
 
@@ -170,8 +173,8 @@ must be on the same Wi-Fi network.
 
 - **Wrong mute**: when Hush muted something it shouldn't have, tap it while
   it's muted (or within 5 seconds of it unmuting). Hush unmutes and labels the
-  frames behind that mute as `content`. It then stays unmuted until it has seen 30 seconds of content in
-  a row.
+  frames behind that mute as `content`. It then stays unmuted until it has seen
+  30 seconds of content in a row.
 - **Missed ad**: when an ad plays and Hush didn't mute, tap it. Hush mutes
   and opens a range starting where it thinks the ad began. Tap **Ad over**
   when it ends, nudge either edge a frame at a time with ◀ ▶, then
@@ -191,9 +194,10 @@ it on at home. It's off until you turn it on.
 
 ### Improving accuracy over time
 
-Hush gets better the more you correct it. After a session, retrain with
-**Retrain** (or **Train Model** in Window → Models) to incorporate any corrections. A few sessions of active
-correction usually gets the model to the point where it rarely makes mistakes.
+Hush gets better the more you correct it. After a session, use **Retrain** (or
+**Train Model** in Window → Models) to incorporate your corrections. A few
+sessions of active correction usually gets the model to the point where it
+rarely makes mistakes.
 
 ---
 
@@ -209,7 +213,8 @@ correction usually gets the model to the point where it rarely makes mistakes.
   --mute-delay N       Ad frames before muting (default: 2)
   --unmute-delay N     Content frames before unmuting (default: 3)
   --bulk-interval N    Seconds between frames Bulk capture saves (default: 7)
-  --history-size N     Frames kept in the live monitor history (default: 150)
+  --history-size N     Frames kept in the main window's history (default: 150)
+  --screenshot-dir DIR Where stored frames go (default: screenshots/)
   --remote-port PORT   Run the phone remote on PORT, overriding Settings; 0 = off
   --no-model           Start without a model, as on a first run (Bulk capture on,
                        Auto mute unavailable); handy with --sandbox
@@ -222,16 +227,17 @@ its own frames instead of taking them from the extension. Each shows its number
 and a picture of what it really is: ⚾ content, 🤑 ad, or a gray square for
 neither. An orange bar across the top sets **True** (what the next frames
 really are) and **Predicted** (what the model will say, shown as usual by the
-frame's border color). For example, true content with predicted ad makes Hush mute by
-mistake within two frames, ready for Wrong mute; true ad with predicted content
-is a missed ad. There's no tab to silence, so the bar also shows 🔇 Muted or
-🔊 Sound on. Setting the monitoring interval to 0.5 s in Settings speeds things up.
+frame's border color). For example, true content with predicted ad makes Hush
+mute by mistake within two frames, ready for Wrong mute; true ad with predicted
+content is a missed ad. There's no tab to silence, so the bar also shows
+🔇 Muted or 🔊 Sound on. Setting the monitoring interval to 0.5 s in Settings
+speeds things up.
 
 Your active model is read but nothing is written anywhere except the sandbox
-directory, which is shown in the bar and the window title, and logged at startup. Hush never deletes it; macOS clears `/tmp`
-on its own. Settings in the sandbox start at their defaults and don't affect
-your real ones, so to try the phone remote alongside a running Hush, add
-`--remote-port 5151`.
+directory, which is shown in the bar and the window title, and logged at
+startup. Hush never deletes it; macOS clears `/tmp` on its own. Settings in the
+sandbox start at their defaults and don't affect your real ones, so to try the
+phone remote alongside a running Hush, add `--remote-port 5151`.
 
 ### Launching from Finder (macOS)
 
@@ -257,8 +263,8 @@ dialog counts the repeats instead of opening new ones.
 
 ### Extension popup
 
-Click the Hush icon to see: connection status, current mode, capture interval,
-and mute state. An **Unmute** button appears when the tab is muted by Hush,
+Click the Hush icon to see: connection status, whether it's capturing, the
+capture interval, and mute state. An **Unmute** button appears when the tab is muted by Hush,
 letting you override it.
 
 ### Label taxonomy
@@ -292,7 +298,8 @@ hush/
 │   ├── remote_server.py      Phone remote server (LAN, opt-in)
 │   ├── remote_page.html      Phone remote page
 │   ├── sandbox.py            Sandbox mode: synthetic frames, throwaway storage
-│   ├── corrections.py        Finds the frames behind a wrong mute
+│   ├── corrections.py        Finds the frames behind a wrong mute, guesses where a missed ad began
+│   ├── live_display.py       Which frames the main grid shows, and holding them still
 │   ├── frame_pipeline.py     Frame classification pipeline
 │   ├── train.py              Feature extraction + classifier training
 │   ├── train_dialog.py       In-app training UI
@@ -311,7 +318,7 @@ hush/
 ├── tests/
 ├── hush.db                   SQLite database — frames, labels, features, training runs (gitignored)
 ├── models/                   Trained classifiers (gitignored)
-└── screenshots/              Captured and relabeled frames (gitignored)
+└── screenshots/              Captured and labeled frames (gitignored)
 ```
 
 ---
@@ -322,6 +329,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-594 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+597 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.

@@ -1,7 +1,5 @@
 # Windows — Plan
 
-**Status:** PLANNED (reviewed 2026-12-12). Branch `windows`.
-
 ---
 
 ## Overview
@@ -125,3 +123,15 @@ Phase 4 rewrites exactly this area (frame handling with and without a model, bul
 ## Considered and dropped
 
 - **Keeping the main grid in step with edits made in Review.** If you relabel or delete a frame in Review that's also in the main window's grid (a bulk-captured frame from the last few minutes), the main grid's tile won't change until the frame ages out of the history; a deleted one shows "[missing]". It's a rare case with no harm to the data, so it's left alone.
+
+## Course corrections
+
+All 2026-12-12, from John trying each phase, unless noted. (Before this section existed, some of them were written straight into the phases above: the status tag's place, Models as a window, `--no-model`.)
+
+- **The switches are drawn as on/off switches**, not toggle buttons, which didn't read as settings.
+- **The footer reads `P(label)=X%`**, the probability of the label shown, not P(ad). "content 3%" didn't say what the 3% was.
+- **Tiles are 16:9**, so frames fill them and more rows fit.
+- **Double-click zooms**, in both windows. Review's zoom steps through every page rather than only the current one, and its footer matches the tiles'.
+- **Unexpected errors open a dialog and Hush keeps running** (`error_report.py`). Not in the plan: a test run showed that PyQt6 aborts the process on an exception in a slot.
+- **Review's bar was restyled**, with search as you type.
+- **Loading a model (Phase 5, 2026-12-25).** Phase 4 said `_sync_stream` runs on a model load, but it didn't, so after training a first model the Auto mute switch stayed disabled and frames kept coming every 7 s. Fixed, along with Auto mute turning itself back on when a new model needed a rebuilt pipeline.

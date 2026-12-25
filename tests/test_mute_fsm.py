@@ -334,7 +334,7 @@ class TestAnyOverride:
     def test_a_muted_override_has_no_countdown_and_is_not_cancelled(self):
         fsm = MuteFSM()
         fsm.update('content', user_muted=True)
-        assert fsm.override_is_muted
+        assert fsm.mode == MuteMode.OVERRIDE_AFTER_MUTE
         assert fsm.override_frames_remaining() == 0
         fsm.cancel_override()
         assert fsm.override and fsm.muted

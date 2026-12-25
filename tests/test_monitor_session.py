@@ -13,6 +13,7 @@ import pytest
 
 from hush.corrections import EDGE_START, frames_for_seconds
 from hush.monitor_session import WRONG_MUTE_HOLD_S, MonitorSession, stream_interval
+from hush.mute_fsm import MuteMode
 from tests.fakes import make_fake_pipeline, make_jpeg_bytes
 
 AD = [0.95, 0.03, 0.02]
@@ -246,7 +247,7 @@ class TestMissedAd:
         h.audio.mute.assert_called_once()
         assert h.session.missed_ad.is_open
         h.feed(CONTENT)  # the FSM sees the manual mute and holds it
-        assert h.fsm.override_is_muted
+        assert h.fsm.mode == MuteMode.OVERRIDE_AFTER_MUTE
 
     def test_second_start_ignored(self, h):
         h.feed(*[CONTENT] * 10)

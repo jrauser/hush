@@ -1,11 +1,13 @@
-"""Hush v2 Desktop App — PyQt6 GUI with Live Monitor and Bulk Capture views.
+"""Hush desktop app: the main window, and the entry point.
 
-Entry point: python -m hush.v2app
+Run with: python -m hush.v2app
 
-Launches the FastAPI server in a background thread, connects to the Chrome
-extension, and provides two modes:
-  - Live Monitoring: real-time frame classification and mute/unmute control
-  - Bulk Capture: paginated labeling grid for training data
+The main window owns the frames from the Chrome extension. It shows them as
+they arrive and has two switches: Auto mute (mute and unmute from the model's
+predictions) and Bulk capture (save frames to label later). Monitoring and
+corrections live in MonitorSession; this module draws around it, and opens the
+Review and Models windows. The extension and phone servers run in background
+threads and reach the window through SignalBridge.
 """
 
 import argparse
@@ -235,10 +237,10 @@ class HushApp(QMainWindow):
 
         self._store = LabelStore(args.db)
 
-        # Selection manager (shared between modes)
+        # Frames selected in the grid
         self._sel = SelectionManager(on_change=self._on_selection_changed)
 
-        # ── Live mode state ──────────────────────────────────────────────
+        # ── Grid display state ───────────────────────────────────────────
         self._live_display = LiveDisplay(LIVE_DISPLAY_SIZE)
         self._catch_up_timer = QTimer(self)
         self._catch_up_timer.timeout.connect(self._catch_up_step)
@@ -255,8 +257,6 @@ class HushApp(QMainWindow):
         self._train_worker: Optional[TrainWorker] = None
         self._training = RemoteTraining()
         self._model_summary = ""  # active model's name and AUC, set on load
-
-        # ── Bulk mode state ──────────────────────────────────────────────
 
         self._model_path: str = ""
         self._syncing_switches = False  # see _sync_switches
@@ -389,10 +389,10 @@ class HushApp(QMainWindow):
         self._escape_btn = self._control_button("", "#34495e", self._on_escape)
         lc_layout.addWidget(self._escape_btn)
         lc_layout.addSpacing(12)
-        self._paused_label = QLabel()
-        self._paused_label.setFont(QFont("Helvetica", 13, QFont.Weight.Bold))
-        self._paused_label.setStyleSheet("color: #c0392b;")
-        lc_layout.addWidget(self._paused_label)
+        self._notice_label = QLabel()
+        self._notice_label.setFont(QFont("Helvetica", 13, QFont.Weight.Bold))
+        self._notice_label.setStyleSheet("color: #c0392b;")
+        lc_layout.addWidget(self._notice_label)
         lc_layout.addStretch(1)
         # Right: Retrain acts on all the corrections, not one mistake.
         self._retrain_btn = self._control_button(
@@ -587,10 +587,15 @@ class HushApp(QMainWindow):
                 self._review.set_model_path(model_path)
             if self._models is not None:
                 self._models.set_active_model(model_path)
-            self._statusbar.showMessage(f"Model: {self._model_name}")
         except Exception as e:
             logger.error("Failed to load model: %s", e)
             self._statusbar.showMessage(f"Model error: {e}")
+            return
+        # A first model makes Auto mute available, which changes how often the
+        # extension should send frames; a rebuilt pipeline empties the grid.
+        self._sync_stream()
+        self._render_grid()
+        self._update_status()
 
     def _install_model(self, bundle: dict, model_path: str):
         """Put a model into service.
@@ -599,13 +604,15 @@ class HushApp(QMainWindow):
         classifier is swapped: the FSM (mute state, override), frame history
         and temp frames carry over, and the extractor isn't reloaded. That is
         what makes swapping models mid-stream safe. Otherwise the live state
-        is torn down and a fresh pipeline is built.
+        is torn down and a fresh pipeline is built. Auto mute stays off if it
+        was off.
         """
         if self._session.pipeline and self._session.pipeline.can_swap(bundle):
             self._session.pipeline.swap_classifier(bundle)
             logger.info("Swapped classifier in place: %s", model_path)
             return
 
+        auto_mute_was_off = self._session.pipeline is not None and not self._session.auto_mute
         self._teardown_live()
         self._session.pipeline = FramePipeline(
             bundle=bundle,
@@ -615,6 +622,8 @@ class HushApp(QMainWindow):
             unmute_delay=self.args.unmute_delay,
             prediction_override=self._sandbox_prediction if self._sandbox_controls else None,
         )
+        if auto_mute_was_off:
+            self._session.set_auto_mute(False)
         logger.info("Loaded model with a new pipeline: %s", model_path)
 
     def _sandbox_prediction(self) -> str:
@@ -754,9 +763,6 @@ class HushApp(QMainWindow):
     # ── Server callbacks (run on main thread via signals) ─────────────────────
 
     def _on_frame_received(self, frame_data: FrameData):
-        self._on_frame_live(frame_data)
-
-    def _on_frame_live(self, frame_data: FrameData):
         processed = self._session.process_frame(frame_data.image_bytes, frame_data.timestamp)
         if processed is None:
             return
@@ -765,7 +771,7 @@ class HushApp(QMainWindow):
         old = processed.evicted
         if old is not None:
             if self._live_display.must_thaw_before_evicting(old):
-                logger.info("Display paused too long: a shown frame aged out; "
+                logger.info("Grid held too long: a shown frame aged out; "
                             "clearing the selection and resuming")
                 self._sel.clear()  # thaws the display
             self._sel.deselect(old.frame_id)
@@ -851,8 +857,8 @@ class HushApp(QMainWindow):
                 (self._escape_btn, spec.escape),
                 (self._retrain_btn, spec.retrain)):
             _apply_button_spec(button, button_spec)
-        self._paused_label.setVisible(spec.notice is not None)
-        self._paused_label.setText(spec.notice or "")
+        self._notice_label.setVisible(spec.notice is not None)
+        self._notice_label.setText(spec.notice or "")
         waiting = self._live_display.frozen or self._live_display.catching_up
         self._live_strip.show_frames(
             self._live_display.strip_frames(self._session.history) if waiting else None)
@@ -916,7 +922,7 @@ class HushApp(QMainWindow):
         self._render_live_grid()
 
     def _render_live_grid(self):
-        """Live mode: newest at top, fill right-to-left, slide-down animation.
+        """Newest at top, fill right-to-left, slide-down animation.
 
         The top row fills right-to-left: empty cells get dashed placeholders,
         and each new frame replaces the rightmost placeholder. Nothing moves
@@ -1084,14 +1090,8 @@ class HushApp(QMainWindow):
     # ── Relabeling ────────────────────────────────────────────────────────────
 
     def _relabel_selected(self, label: str):
-        if self._sel.count() == 0:
-            return
-
-        self._relabel_selected_live(label)
-
-    def _relabel_selected_live(self, label: str):
-        """Relabel selected frames in Live mode — save to screenshots/ and DB."""
-        if not self._session.pipeline:
+        """Label the selected frames, saving them to screenshots/ and the DB."""
+        if self._sel.count() == 0 or not self._session.pipeline:
             return
         selected = self._sel.selected
         frames = [r for r in self._session.history if r.frame_id in selected]

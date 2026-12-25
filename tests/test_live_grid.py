@@ -59,7 +59,7 @@ def make_app(qapp, tmp_path):
 
 def _feed(app, n):
     for _ in range(n):
-        app._on_frame_live(FrameData(image_bytes=make_jpeg_bytes(), timestamp="", tab_url=""))
+        app._on_frame_received(FrameData(image_bytes=make_jpeg_bytes(), timestamp="", tab_url=""))
 
 
 def _press(app, key, text=""):
@@ -80,8 +80,8 @@ class TestFrozenDisplay:
         _feed(app, 3)
 
         assert app._visible_items() == shown
-        assert app._paused_label.isVisibleTo(app)
-        assert app._paused_label.text() == HELD_GRID_TEXT
+        assert app._notice_label.isVisibleTo(app)
+        assert app._notice_label.text() == HELD_GRID_TEXT
         assert "3 new frames" in app._live_strip.count_label.text()
 
     def test_esc_clears_and_resumes(self, make_app):
@@ -93,7 +93,7 @@ class TestFrozenDisplay:
         _press(app, Qt.Key.Key_Escape)
 
         assert app._sel.count() == 0
-        assert not app._paused_label.isVisibleTo(app)
+        assert not app._notice_label.isVisibleTo(app)
         _finish_catch_up(app)
         assert app._visible_items()[0] is _newest(app)
 
@@ -265,7 +265,7 @@ class TestBracketingWhileTheAdPlays:
         assert app._sel.selected == _range_ids(app)
         assert app._sel.count() > 1
         assert not app._live_display.frozen
-        assert app._paused_label.text() == MISSED_AD_PLAYING_TEXT
+        assert app._notice_label.text() == MISSED_AD_PLAYING_TEXT
 
     def test_new_frames_join_the_range(self, make_app):
         app = _bracketing_app(make_app)
@@ -309,7 +309,7 @@ class TestBracketingWhileTheAdPlays:
         assert app._session.missed_ad is None
         app._server.unmute.assert_called_once()
         assert app._sel.count() == 0
-        assert not app._paused_label.isVisible()
+        assert not app._notice_label.isVisible()
         assert not any(f.user_label for f in app._session.history)
 
 
@@ -320,7 +320,7 @@ class TestBracketingAfterAdOver:
         assert app._live_display.frozen
         assert app._sel.selected == _range_ids(app)
         n = len(_range_ids(app))
-        assert app._paused_label.text() == MISSED_AD_OVER_TEXT.format(n_frames=f"{n} frames")
+        assert app._notice_label.text() == MISSED_AD_OVER_TEXT.format(n_frames=f"{n} frames")
 
     def test_a_long_ad_is_shown_whole_with_frames_before_it(self, make_app):
         app = _ad_over_app(make_app, n_ad=LIVE_DISPLAY_SIZE + 10)
@@ -597,9 +597,9 @@ class TestWrongMuteOverrideControls:
     def test_notice_says_how_long(self, make_app):
         app = self._overridden_app(make_app)
         run = app._session.pipeline.fsm.hold.content_run
-        assert app._paused_label.text() == WRONG_MUTE_OVERRIDE_TEXT.format(seconds=run * 2)
+        assert app._notice_label.text() == WRONG_MUTE_OVERRIDE_TEXT.format(seconds=run * 2)
         _feed_probs(app, CONTENT_PROBS, 3)
-        assert app._paused_label.text() == WRONG_MUTE_OVERRIDE_TEXT.format(seconds=(run - 3) * 2)
+        assert app._notice_label.text() == WRONG_MUTE_OVERRIDE_TEXT.format(seconds=(run - 3) * 2)
 
     def test_cancel_button_shows_only_during_the_override(self, make_app):
         app = make_app()
@@ -614,7 +614,7 @@ class TestWrongMuteOverrideControls:
             app._cancel_override_btn.click()
         assert app._session.pipeline.fsm.hold is None
         assert not app._cancel_override_btn.isVisibleTo(app)
-        assert not app._paused_label.isVisibleTo(app)
+        assert not app._notice_label.isVisibleTo(app)
         assert "Wrong-mute override ended by the user" in caplog.text
         _feed_probs(app, AD_PROBS, 2)
         assert app._session.pipeline.fsm.muted
@@ -636,8 +636,8 @@ class TestEveryOverrideIsShown:
         _feed_probs(app, AD_PROBS, 5)  # the model still says ad
 
         assert app._live_status_key() == "OVERRIDE"
-        assert app._paused_label.isVisibleTo(app)
-        assert app._paused_label.text() == UNMUTE_OVERRIDE_TEXT.format(seconds=3 * 2)
+        assert app._notice_label.isVisibleTo(app)
+        assert app._notice_label.text() == UNMUTE_OVERRIDE_TEXT.format(seconds=3 * 2)
         assert app._cancel_override_btn.isVisibleTo(app)
 
         app._cancel_override_btn.click()
@@ -650,7 +650,7 @@ class TestEveryOverrideIsShown:
         _feed_probs(app, CONTENT_PROBS, 2)
         app._on_override(True)  # muted by hand in the browser
         _feed_probs(app, CONTENT_PROBS, 1)
-        assert app._paused_label.text() == MUTE_OVERRIDE_TEXT
+        assert app._notice_label.text() == MUTE_OVERRIDE_TEXT
         assert not app._cancel_override_btn.isVisibleTo(app)
 
     def test_missed_ad_stays_available_during_an_override(self, make_app):
@@ -1112,8 +1112,38 @@ class TestStartingWithoutAModel:
         _feed(app, 2)
         assert len(app._visible_items()) == 2 and all(f.saved for f in app._visible_items())
         assert app._live_status_key() == "CAPTURING"
-        assert app._paused_label.text() == NO_MODEL_CAPTURING_TEXT
+        assert app._notice_label.text() == NO_MODEL_CAPTURING_TEXT
         app.close()
+
+    def test_first_model_turns_on_auto_mute_and_speeds_up_the_stream(self, qapp, tmp_path):
+        app = self._app(qapp, tmp_path)
+        app._server.extension.connected = True
+        app._server.set_mode.reset_mock()
+        _load_with_a_new_pipeline(app)
+        assert app._auto_mute_action.isEnabled() and app._auto_mute_action.isChecked()
+        app._server.set_mode.assert_called_with("active", interval_sec=app.args.interval)
+        app.close()
+
+
+def _load_with_a_new_pipeline(app):
+    """Load a model the running pipeline can't swap in, so it's rebuilt."""
+    pipeline = make_fake_pipeline()
+    pipeline.can_swap = lambda bundle: False
+    with patch("hush.v2app.os.path.isfile", return_value=True), \
+         patch("hush.v2app.load_model", return_value={"extractor": "clip"}), \
+         patch("hush.v2app.FramePipeline", return_value=pipeline):
+        app._load_model("models/new.joblib")
+
+
+class TestRebuildingThePipeline:
+    @pytest.mark.parametrize("auto_mute", [True, False])
+    def test_auto_mute_stays_as_it_was(self, make_app, auto_mute):
+        app = make_app()
+        app._session.pipeline.can_swap = lambda bundle: False
+        app._set_auto_mute(auto_mute)
+        _load_with_a_new_pipeline(app)
+        assert app._session.auto_mute is auto_mute
+        assert app._auto_mute_action.isChecked() is auto_mute
 
 
 class TestZoomFromTheGrid:

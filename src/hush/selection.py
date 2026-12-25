@@ -3,7 +3,7 @@
 The standard Mac rules: a click selects just that item, shift-click selects
 the run from the anchor to it, ⌘-click adds or removes one item, and
 dragging selects the run from where the press started to where the pointer
-is, like selecting text. Used by both the live grid and Training Data. Pure
+is, like selecting text. Used by both the main grid and Review. Pure
 logic, no GUI imports. An optional callback reports every change, so the app
 can react (e.g. freeze the live grid while anything is selected).
 """

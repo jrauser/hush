@@ -92,12 +92,6 @@ class LabelStore:
             )
             return cursor.lastrowid
 
-    def get_unlabeled(self):
-        rows = self.conn.execute(
-            "SELECT * FROM screenshots WHERE label IS NULL ORDER BY captured_at"
-        ).fetchall()
-        return [dict(r) for r in rows]
-
     def get_labeled(self):
         rows = self.conn.execute(
             "SELECT * FROM screenshots WHERE label IS NOT NULL ORDER BY captured_at"
