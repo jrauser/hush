@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from hush.frame_pipeline import FrameResult
+from hush.frame_pipeline import LABEL_NAMES, FrameResult
 
 LABEL_COLORS = {
     "ad": "#c0392b",
@@ -42,7 +42,8 @@ TILE_W = THUMB_SIZE + 10    # a tile: image, caption and prediction border
 CAPTION_H = 26              # the footer under the image
 CAPTION_FONT_PT = 12
 TAG_FONT_PT = 11
-TILE_IMAGE_H = THUMB_SIZE - 10
+FRAME_ASPECT = 16 / 9       # browser video; a frame that differs is letterboxed
+TILE_IMAGE_H = round(THUMB_SIZE / FRAME_ASPECT)
 TILE_CHROME = 12            # border, margins, spacing and a little air
 TILE_H = TILE_IMAGE_H + CAPTION_H + TILE_CHROME
 GRID_PADDING = 4
@@ -50,6 +51,7 @@ CELL_W = TILE_W + 2 * SELECTION_SPACE + GRID_PADDING
 CELL_H = TILE_H + 2 * SELECTION_SPACE + GRID_PADDING
 GRID_MARGIN = 8
 FADE_S = 0.25  # frames fade into the grid, and out of the strip, over this long
+ZOOM_CAPTION_PT = 18
 AUTOSCROLL_MARGIN = 40  # px from a grid's top or bottom where a drag scrolls it
 AUTOSCROLL_STEP = 20    # px per pointer move
 
@@ -105,6 +107,23 @@ def _drop_effect(widget: QWidget):
         widget.setGraphicsEffect(None)
 
 
+def label_probability(result: FrameResult) -> Optional[float]:
+    """The model's probability for the label the tile shows, if it has one."""
+    label = result.display_label
+    if result.probs is None or label not in LABEL_NAMES:
+        return None
+    return result.probs[LABEL_NAMES.index(label)]
+
+
+def caption_text(result: FrameResult) -> str:
+    """"P(label)=X%": the model's probability for the label shown (its
+    prediction, or your label). Just the label when there's no probability."""
+    p = label_probability(result)
+    if p is not None:
+        return f"P({result.display_label})={p:.0%}"
+    return result.display_label or "unlabeled"
+
+
 def status_tag(result: FrameResult) -> Optional[str]:
     """What Hush has stored for the frame; None if nothing yet."""
     if result.relabeled:
@@ -131,6 +150,7 @@ class FrameThumb(QFrame):
     """
 
     pressed = pyqtSignal(int, bool, bool)  # index, shift held, ⌘ held
+    double_clicked = pyqtSignal(int)       # index
     dragged = pyqtSignal(QPoint)           # the pointer's global position
     released = pyqtSignal()
 
@@ -194,11 +214,8 @@ class FrameThumb(QFrame):
     @staticmethod
     def _build_caption(result: FrameResult, display_label: Optional[str],
                        color: str) -> QFrame:
-        """The footer: the label and P(ad), big enough to read at a glance."""
-        if display_label and result.prob_ad is not None:
-            text = f"{display_label}  {result.prob_ad:.0%}"
-        else:
-            text = display_label or "unlabeled"
+        """The footer: caption_text(), big enough to read at a glance."""
+        text = caption_text(result)
         caption = QFrame()
         caption.setObjectName("caption")
         caption.setFixedHeight(CAPTION_H)
@@ -283,6 +300,11 @@ class FrameThumb(QFrame):
     def mouseReleaseEvent(self, event):
         self.released.emit()
 
+    def mouseDoubleClickEvent(self, event):
+        # The first click of the pair already arrived as a press, so the
+        # frame is selected; this only adds the zoom.
+        self.double_clicked.emit(self.idx)
+
 
 class TileInteraction:
     """Mouse handling shared by every grid of frame tiles.
@@ -296,11 +318,13 @@ class TileInteraction:
     """
 
     def __init__(self, scroll_area: QScrollArea, on_press: Callable[[int, bool, bool], None],
-                 on_drag: Callable[[int], None], rebuild: Callable[[], None]):
+                 on_drag: Callable[[int], None], rebuild: Callable[[], None],
+                 on_double_click: Callable[[int], None]):
         self._scroll_area = scroll_area
         self._on_press = on_press    # (tile index, shift held, ⌘ held)
         self._on_drag = on_drag      # (index of the tile under the pointer)
         self._rebuild = rebuild
+        self._on_double_click = on_double_click  # (tile index): zoom
         self.pointer_down = False
         self.rebuild_pending = False
 
@@ -308,6 +332,11 @@ class TileInteraction:
         tile.pressed.connect(self.pressed)
         tile.dragged.connect(self.dragged)
         tile.released.connect(self.released)
+        tile.double_clicked.connect(self._double_clicked)
+
+    def _double_clicked(self, idx: int):
+        self.pointer_down = False  # the zoom view takes over; no drag follows
+        self._on_double_click(idx)
 
     def pressed(self, idx: int, shift: bool, toggle: bool):
         self.pointer_down = True
@@ -403,13 +432,19 @@ class ZoomWindow(QDialog):
         self._img_label.setStyleSheet("background: black;")
         layout.addWidget(self._img_label, stretch=1)
 
-        self._info_label = QLabel()
-        self._info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._info_label.setFont(QFont("Helvetica", 11))
-        self._info_label.setStyleSheet(
-            "padding: 6px; background: #1a252f; color: #ecf0f1;"
-        )
-        layout.addWidget(self._info_label)
+        # The footer: like a tile's, "P(label)=X%" on the prediction's color,
+        # and the file name.
+        self._footer = QFrame()
+        footer_row = QHBoxLayout(self._footer)
+        footer_row.setContentsMargins(14, 6, 14, 6)
+        self._caption_label = QLabel()
+        self._caption_label.setFont(QFont("Helvetica", ZOOM_CAPTION_PT, QFont.Weight.Bold))
+        footer_row.addWidget(self._caption_label)
+        footer_row.addStretch(1)
+        self._name_label = QLabel()
+        self._name_label.setFont(QFont("Helvetica", 12))
+        footer_row.addWidget(self._name_label)
+        layout.addWidget(self._footer)
 
         self._show(self._idx)
 
@@ -430,10 +465,14 @@ class ZoomWindow(QDialog):
         else:
             self._img_label.setText("[cannot load image]")
 
-        label = item.user_label or item.pred_label or "unlabeled"
         fname = os.path.basename(item.path)
-        self._info_label.setText(f"{fname}  [{label}]")
-        self.setWindowTitle(f"{fname}  [{label}]")
+        caption = caption_text(item)
+        self._caption_label.setText(caption)
+        self._name_label.setText(fname)
+        self._footer.setStyleSheet(
+            f"QFrame {{ background: {prediction_color(item)}; }}"
+            "QLabel { color: white; background: transparent; }")
+        self.setWindowTitle(f"{fname}  {caption}")
         self.navigated.emit(item)
 
     def keyPressEvent(self, event):

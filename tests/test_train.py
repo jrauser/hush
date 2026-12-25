@@ -464,9 +464,11 @@ class TestScoreLabeledFrames:
 
     def test_scores_are_valid_probabilities(self, db_with_labeled_data):
         scores, _, _ = self._train_and_score(db_with_labeled_data)
-        for sid, (p_true, p_ad) in scores.items():
+        for sid, (p_true, probs) in scores.items():
             assert 0.0 <= p_true <= 1.0, f"p_true out of range for id {sid}"
-            assert 0.0 <= p_ad <= 1.0, f"p_ad out of range for id {sid}"
+            assert all(0.0 <= p <= 1.0 for p in probs.values()), f"bad probs for id {sid}"
+            assert abs(sum(probs.values()) - 1.0) < 1e-6
+            assert p_true in probs.values()
 
     def test_returns_empty_when_no_features_cached(self, tmp_path):
         """If features table is empty, return empty dict."""

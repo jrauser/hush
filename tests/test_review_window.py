@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QKeyEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from hush.label_store import LabelStore  # noqa: E402
 from hush.review_window import SORT_SUSPICIOUS, ReviewWindow  # noqa: E402
@@ -66,11 +66,16 @@ class TestBrowsing:
         review._filter_combo.setCurrentText("Ad")
         assert [os.path.basename(k) for k in review._visible_keys()] == ["f000.jpg"]
 
-    def test_search(self, make_review):
+    def test_search_filters_as_you_type_and_clears(self, make_review):
         review = make_review(3)
         review._search_input.setText("f001")
-        review._apply_filter()
         assert len(review._visible_keys()) == 1
+        review._search_input.clear()  # what the field's clear button does
+        assert len(review._visible_keys()) == 3
+
+    def test_page_indicator(self, make_review):
+        review = make_review(300)
+        assert review._page_label.text() == f"Page 1 of {review._total_pages()}"
 
     def test_pages(self, make_review):
         review = make_review(300)
@@ -150,13 +155,17 @@ class TestSuspiciousFirst:
     def test_sorts_by_disagreement(self, make_review):
         review = make_review(3, labels=("ad", "ad", "ad"))
         ids = {os.path.basename(r["filename"]): r["id"] for r in review._store.get_all()}
-        scores = {ids["f000.jpg"]: (0.9, 0.9), ids["f001.jpg"]: (0.1, 0.1),
-                  ids["f002.jpg"]: (0.5, 0.5)}
+        def score(p_ad):
+            return (p_ad, {"ad": p_ad, "content": 1 - p_ad, "neither": 0.0})
+        scores = {ids["f000.jpg"]: score(0.9), ids["f001.jpg"]: score(0.1),
+                  ids["f002.jpg"]: score(0.5)}
         review.set_model_path("models/x.joblib")
         with patch("hush.review_window.score_labeled_frames", return_value=scores):
             review._sort_combo.setCurrentText(SORT_SUSPICIOUS)
         assert [os.path.basename(k) for k in review._visible_keys()] == [
             "f001.jpg", "f002.jpg", "f000.jpg"]
+        captions = [t.findChild(QLabel, "caption_text").text() for t in review._tiles_shown]
+        assert captions == ["P(ad)=10%", "P(ad)=50%", "P(ad)=90%"]
 
     def test_a_new_model_clears_the_scores(self, make_review):
         review = make_review(1)
@@ -174,7 +183,49 @@ class TestKeepsCurrent:
         assert review._sel.selected == selected
 
     def test_tiles_have_no_status_tag(self, make_review):
-        from PyQt6.QtWidgets import QLabel
         review = make_review(2, labels=("ad", None))
         assert all(t.findChild(QLabel, "status_tag") is None for t in review._tiles_shown)
+
+
+class TestZoom:
+    def test_double_click_opens_zoom_on_that_frame(self, make_review):
+        review = make_review(3)
+        tile = review._tiles_shown[1]
+        with patch("hush.review_window.ZoomWindow") as zoom:
+            tile.pressed.emit(1, False, False)   # the first click of the pair
+            tile.double_clicked.emit(1)
+        zoom.assert_called_once()
+        items, start = zoom.call_args.args[:2]
+        assert items[start].path == review._visible_keys()[1]
+        assert review._sel.selected == {review._visible_keys()[1]}
+
+    def test_zoom_footer_shows_the_probability(self, make_review):
+        from hush.grid_widgets import ZoomWindow
+        review = make_review(1, labels=("ad",))
+        row = review._store.get_all()[0]
+        review._score_cache = {row["id"]: (0.12, {"ad": 0.12, "content": 0.8, "neither": 0.08})}
+        zoom = ZoomWindow(review._visible_items(), 0)
+        assert zoom._caption_label.text() == "P(ad)=12%"
+        assert zoom._name_label.text() == "f000.jpg"
+        zoom.close()
+
+    def test_zoom_steps_through_every_page(self, make_review):
+        review = make_review(300)
+        per_page = review._page_size()
+        last_on_page = review._visible_keys()[-1]
+        review._on_press(per_page - 1, False, False)  # the page's last frame
+        with patch("hush.review_window.ZoomWindow") as zoom:
+            review._open_zoom()
+        items, start = zoom.call_args.args[:2]
+        assert len(items) == 300
+        assert items[start].path == last_on_page
+        assert items[start + 1].path == review._rows[per_page]["filename"]
+
+    def test_the_grid_follows_the_zoom_to_another_page(self, make_review):
+        review = make_review(300)
+        per_page = review._page_size()
+        next_page_first = review._row_to_result(review._rows[per_page])
+        review._on_zoom_navigate(next_page_first)
+        assert review._page == 1
+        assert review._sel.selected == {next_page_first.path}
 

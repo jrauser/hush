@@ -45,6 +45,7 @@ Files numbered `99` are parked ideas (sketches only). One gets the next feature 
 - `src/hush/remote_server.py`, `remote_page.html`: the phone remote, a separate opt-in FastAPI server on the LAN. Turn it on with Settings → Phone remote (off by default; default port 5150; takes effect immediately) or `--remote-port`.
 - `src/hush/mute_fsm.py`: the mute state machine (pure logic); its state is one `MuteMode`.
 - `src/hush/grid_widgets.py`: frame tiles (with the status tag), placeholders, the zoom view and the thumbnail cache, shared by the Monitor grid and (soon) the Review window.
+- `src/hush/error_report.py`: unexpected errors open a dialog (with the traceback) instead of quitting Hush.
 - `src/hush/monitor_session.py`: monitoring and corrections without Qt (pipeline, history, Wrong mute, the missed ad, undo), driven by both the desktop and the phone.
 - `src/hush/monitor_bar.py`: what the Monitor bar and header show, as pure functions of a `MonitorState` snapshot. `tests/test_monitor_bar.py` checks rules over every combination of states.
 - `src/hush/sandbox.py`: sandbox mode (`--sandbox`). `SyntheticSource` stands in for `HushServer` and makes frames on a timer (frame number plus an emoji for the true label); `SandboxPaths` and `check_sandbox_paths` keep every write inside `/tmp/hush_sandbox_*`.

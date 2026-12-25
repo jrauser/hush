@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
 )
 
 from hush.app_icon import app_icon
+from hush.error_report import ErrorReporter
 from hush.frame_pipeline import FramePipeline, FrameResult, load_model
 from hush.grid_widgets import (
     CELL_H, CELL_W, FADE_S, GRID_MARGIN, THUMB_SIZE, FrameThumb, PlaceholderThumb,
@@ -414,7 +415,8 @@ class HushApp(QMainWindow):
         self._grid_surface.setStyleSheet("background: #ecf0f1;")
         self._scroll_area.setWidget(self._grid_surface)
         self._tiles = TileInteraction(self._scroll_area, on_press=self._on_thumb_clicked,
-                                      on_drag=self._on_drag_to, rebuild=self._render_grid)
+                                      on_drag=self._on_drag_to, rebuild=self._render_grid,
+                                      on_double_click=lambda _: self._open_zoom_for_last_clicked())
         main_layout.addWidget(self._scroll_area, stretch=1)
 
         # ── Legend bar ───────────────────────────────────────────────────
@@ -504,7 +506,7 @@ class HushApp(QMainWindow):
         self._legend_label.setText(
             f"{SELECT_HINT}  \u00b7  "
             "A = ad   C = content   N = neither   X = ignore  \u00b7  "
-            "Z = zoom   Cmd+A = select all   Esc = deselect"
+            "Z or double-click = zoom   Cmd+A = select all   Esc = deselect"
         )
 
     # ── Key bindings ──────────────────────────────────────────────────────────
@@ -1470,6 +1472,9 @@ def main():
     timer.timeout.connect(lambda: None)
 
     window = HushApp(args)
+    # Unexpected errors: a dialog and a log line, instead of PyQt quitting.
+    errors = ErrorReporter(window)
+    errors.install()
     window.show()
 
     sys.exit(app.exec())

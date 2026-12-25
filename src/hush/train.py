@@ -378,7 +378,7 @@ def train_model(
 def score_labeled_frames(
     db_path: str,
     model_path: str,
-) -> dict[int, tuple[float, float]]:
+) -> dict[int, tuple[float, dict[str, float]]]:
     """Score all labeled frames using a trained model bundle.
 
     Uses out-of-fold predictions from cross-validation (stored in the bundle)
@@ -391,12 +391,14 @@ def score_labeled_frames(
 
     Returns
     -------
-    dict mapping screenshot_id -> (p_true_label, p_ad).
+    dict mapping screenshot_id -> (p_true_label, {label: probability}).
     Frames not covered by OOF probs (labeled after training) are omitted.
     """
     bundle = joblib.load(model_path)
     label_map = bundle['label_map']
-    ad_col = label_map.get('ad', 0)
+
+    def by_label(probs) -> dict[str, float]:
+        return {label: float(probs[col]) for label, col in label_map.items()}
 
     store = LabelStore(db_path)
     rows = store.get_labeled()
@@ -412,7 +414,7 @@ def score_labeled_frames(
             probs = oof_probs.get(r['id'])
             if probs is not None:
                 true_col = label_map[r['label']]
-                result[r['id']] = (float(probs[true_col]), float(probs[ad_col]))
+                result[r['id']] = (float(probs[true_col]), by_label(probs))
         return result
 
     # Fallback for old model bundles without OOF probs
@@ -428,7 +430,7 @@ def score_labeled_frames(
     result = {}
     for i, r in enumerate(scored_rows):
         true_col = label_map[r['label']]
-        result[r['id']] = (float(probs[i, true_col]), float(probs[i, ad_col]))
+        result[r['id']] = (float(probs[i, true_col]), by_label(probs[i]))
     return result
 
 

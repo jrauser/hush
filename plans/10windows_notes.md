@@ -59,3 +59,41 @@
 - **A slip the tests caught:** `_sync_switches` blocked the actions' signals while correcting them, which also blocked `changed`, so a switch didn't move when Hush changed the setting itself (no model, the phone). It now uses a `_syncing_switches` flag to stop the `toggled` handlers re-entering instead.
 - Tests: clicking a switch flips the setting and the menu item; a switch follows the menu; the Auto mute switch is disabled without a model. Checked in a sandbox screenshot in three states. 579 tests.
 
+### The footer says which probability it shows (2026-12-12)
+
+- From review: "content 3%" didn't say what the 3% was (it was always P(ad), even on content frames and in Review). The footer now reads **`P(label)=X%`**, the model's probability for the label the tile shows: its prediction on an unlabeled frame, your label on a labeled one. With no probability (no model, an unscored or unlabeled frame) it shows just the label.
+- Measured first: "content  P(ad)=3%" (139 px) and "neither  P(ad)=100%" (152 px) don't fit the footer's 132 px at 12 pt bold; "P(content)=97%" (120 px) and the widest, "P(neither)=100%" (125 px), do. The label word isn't repeated, since it's the class in the parentheses.
+- In Review this is exactly what "Suspicious first" sorts by. `score_labeled_frames` now returns each frame's full probabilities (`(P(your label), {label: P})`) so the tile can show any class; `grid_widgets.label_probability` reads it from `FrameResult.probs` in both windows.
+- **Worth knowing:** an exception inside a Qt slot aborts the whole process under PyQt6. The first test run did exactly that, on a test still mocking the old score shape (fixed). The app has no handler for this; a bug in any slot would quit Hush.
+- Tests: the caption for a prediction, for your label, and in Review sorted by disagreement; the scores' shape. 581 tests.
+
+### Errors are shown, not fatal (2026-12-12)
+
+- Under PyQt6 an exception escaping a slot aborts the process (it happened in a test run). In the app that would quit Hush mid-game, maybe with the tab muted, leaving only a log line. From review: logs won't get read, so the error should announce itself.
+- `ErrorReporter` (`src/hush/error_report.py`), installed in `main()` as `sys.excepthook`, logs the traceback and shows a non-modal "Hush hit an error" dialog with the error and the traceback under Show Details; Hush keeps running. One dialog at a time: repeats while it's open increment "…and N more since". Ctrl+C still goes to Python.
+- macOS doesn't show a message box's window title, so the headline is the box's main text.
+- Not covered: exceptions in other threads (the extension server, training), which don't abort the app.
+- Tests: shown with its traceback, non-modal, logged, repeats update one dialog, a new dialog after closing, an error inside a Qt slot no longer aborts, Ctrl+C. Checked in a screenshot. 587 tests.
+
+### Double-click to zoom; the zoom view's footer (2026-12-12)
+
+- From review: double-clicking a tile opens the zoom view, in Review and in the Monitor grid alike (one behavior for tiles everywhere). `FrameThumb.double_clicked` → `TileInteraction`'s `on_double_click`; the first click of the pair has already selected the frame, so the zoom opens on it. The legends say "Z or double-click = zoom".
+- The zoom view's footer was "file.jpg  [label]" in small gray text. It now matches the tiles: `caption_text()` (shared, so they can't drift apart) in 18 pt bold on the prediction's color, with the file name smaller on the right.
+- Tests: double-click opens zoom on that frame in both windows; the zoom footer in Review and Monitor. Checked in a screenshot. 591 tests.
+
+### Tiles fit 16:9 frames (2026-12-12)
+
+- From review: the tile's image area was 140×130, nearly square, so a 16:9 frame (140×79) sat between two gray bands. It's now 16:9 (`FRAME_ASPECT`, `TILE_IMAGE_H = 79`); a frame of another shape is letterboxed. Tiles went from 168 to 117 px tall, so more rows fit. Fixed rather than measured per stream: browser video is almost always 16:9, and a fixed size keeps every tile and the grid's layout the same.
+
+### Zoom in Review stepped only through the page (2026-12-12)
+
+- From review: the arrow keys in Review's zoom view stopped near the end of the page. Review handed the zoom view only the current page's frames. It now gets every frame the filter shows, in sort order; as you step, `_on_zoom_navigate` turns the grid to that frame's page and selects it, so closing the zoom leaves you there.
+- Also reported: it stopped *before* the page's last frame. Not reproduced: driving the real zoom view with → reaches the last frame. Possibly a partly hidden bottom row, or a label key (which drops the frame from the zoom's list). Waiting to hear whether it still happens.
+- Tests: zoom gets every page, starting on the right frame; the grid follows to another page. 593 tests.
+
+### Review's bar restyled (2026-12-12)
+
+- From review: the dropdowns were cramped, macOS's native combo boxes keep a fixed height that the app's 14 pt font overflows. The whole bar is now one stylesheet (`BAR_STYLE`): rounded white dropdowns, search field and Prev/Next buttons with room for 14 pt text, quieter labels, even gaps between the groups, and "Page 1 of 40". A styled `QComboBox` loses its native arrow, so a small chevron SVG ships in `src/hush/assets/`.
+- Search filters as you type, and the field's own clear button replaced the separate ✕ button.
+- Tests: search as you type and clearing; the page indicator. Checked in screenshots (the bar, and a dropdown's list). 594 tests.
+

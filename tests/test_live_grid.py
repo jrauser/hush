@@ -931,7 +931,7 @@ class TestFooter:
     def test_a_labeled_frame_says_so(self, make_app):
         thumb = self._thumb(make_app, relabel=True)
         assert thumb.findChild(QLabel, "status_tag").text() == TAG_LABELED
-        assert thumb.findChild(QLabel, "caption_text").text().startswith("content")
+        assert thumb.findChild(QLabel, "caption_text").text().startswith("P(content)=")
 
     def test_a_bulk_captured_frame_says_saved(self, make_app):
         app = make_app()
@@ -943,6 +943,20 @@ class TestFooter:
     def test_an_unstored_frame_has_no_tag(self, make_app):
         thumb = self._thumb(make_app)
         assert thumb.findChild(QLabel, "status_tag") is None
+
+    def test_the_footer_names_the_probability(self, make_app):
+        app = make_app()
+        _feed_probs(app, AD_PROBS, 1)
+        thumb = FrameThumb(_newest(app), idx=0)
+        assert thumb.findChild(QLabel, "caption_text").text() == "P(ad)=95%"
+
+    def test_a_label_you_gave_shows_the_models_probability_for_it(self, make_app):
+        app = make_app()
+        _feed_probs(app, AD_PROBS, 1)
+        app._on_thumb_clicked(0)
+        _press(app, Qt.Key.Key_C, "c")
+        thumb = FrameThumb(_newest(app), idx=0)
+        assert thumb.findChild(QLabel, "caption_text").text() == "P(content)=3%"
 
     def test_the_footer_text_is_readable(self, make_app):
         thumb = self._thumb(make_app)
@@ -1100,4 +1114,25 @@ class TestStartingWithoutAModel:
         assert app._live_status_key() == "CAPTURING"
         assert app._paused_label.text() == NO_MODEL_CAPTURING_TEXT
         app.close()
+
+
+class TestZoomFromTheGrid:
+    def test_double_click_opens_zoom_on_that_frame(self, make_app):
+        app = make_app()
+        _feed(app, 3)
+        tile = next(w for w in app._grid_children if isinstance(w, FrameThumb) and w.idx == 2)
+        with patch("hush.v2app.ZoomWindow") as zoom:
+            tile.pressed.emit(2, False, False)
+            tile.double_clicked.emit(2)
+            tile.released.emit()
+        items, start = zoom.call_args.args[:2]
+        assert items[start] is tile.result
+
+    def test_zoom_footer_matches_the_tile(self, make_app):
+        from hush.grid_widgets import ZoomWindow, caption_text
+        app = make_app()
+        _feed_probs(app, AD_PROBS, 1)
+        zoom = ZoomWindow([_newest(app)], 0)
+        assert zoom._caption_label.text() == caption_text(_newest(app)) == "P(ad)=95%"
+        zoom.close()
 

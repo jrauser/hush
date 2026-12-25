@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QStatusBar, QVBoxLayout, QWidget,
 )
 
-from hush.frame_pipeline import FrameResult
+from hush.frame_pipeline import LABEL_NAMES, FrameResult
 from hush.grid_widgets import (
     CELL_H, CELL_W, GRID_MARGIN, FrameThumb, TileInteraction, ZoomWindow, show_selection,
 )
@@ -44,9 +44,44 @@ LABELS = ("ad", "content", "neither", "ignore")
 REVIEW_LEGEND = (
     "Click, shift-click or drag to select, ⌘-click to add or remove  ·  "
     "A = ad   C = content   N = neither   X = ignore   D = delete  ·  "
-    "Z = zoom   Cmd+A = select all   Esc = deselect  ·  "
+    "Z or double-click = zoom   Cmd+A = select all   Esc = deselect  ·  "
     "←/→ = page   Ctrl+Z = undo"
 )
+SEARCH_W = 220
+PAGE_LABEL_MIN_W = 110
+GROUP_GAP = 14
+_CHEVRON = os.path.join(os.path.dirname(__file__), "assets", "chevron_down.svg")
+# One look for the bar's controls: rounded, white, with room for 14 pt text.
+# A styled QComboBox loses its native arrow, hence the chevron image.
+BAR_STYLE = f"""
+QWidget#review_bar {{ background: #d5d8dc; }}
+QLabel#bar_label {{ color: #566573; font-size: 13pt; }}
+QLabel#page_label {{ color: #2c3e50; font-size: 13pt; }}
+QComboBox, QLineEdit {{
+    background: white; color: #2c3e50; font-size: 14pt;
+    border: 1px solid #aab7b8; border-radius: 6px;
+    padding: 4px 10px; min-height: 22px;
+}}
+QComboBox {{ padding-right: 28px; min-width: 120px; }}
+QComboBox:hover, QLineEdit:hover {{ border-color: #2980b9; }}
+QComboBox:disabled {{ color: #95a5a6; background: #ecf0f1; }}
+QComboBox::drop-down {{
+    subcontrol-origin: padding; subcontrol-position: center right;
+    width: 24px; border: none;
+}}
+QComboBox::down-arrow {{ image: url("{_CHEVRON}"); width: 12px; height: 8px; }}
+QComboBox QAbstractItemView {{
+    background: white; color: #2c3e50; font-size: 14pt;
+    selection-background-color: #2980b9; selection-color: white;
+    border: 1px solid #aab7b8; outline: none;
+}}
+QPushButton {{
+    background: white; color: #2c3e50; font-size: 14pt;
+    border: 1px solid #aab7b8; border-radius: 6px; padding: 5px 14px;
+}}
+QPushButton:hover {{ border-color: #2980b9; }}
+QPushButton:disabled {{ color: #aab7b8; background: #ecf0f1; }}
+"""
 MIN_GRID_W = 600
 MIN_GRID_H = 200
 
@@ -61,8 +96,8 @@ class ReviewWindow(QMainWindow):
         self._store = store
         self._db_path = db_path
         self._model_path = ""
-        # {screenshot_id: (P(true label), P(ad))}, filled on demand, cleared on model change
-        self._score_cache: dict[int, tuple[float, float]] = {}
+        # {screenshot_id: (P(your label), {label: P})}, filled on demand, cleared on model change
+        self._score_cache: dict[int, tuple[float, dict[str, float]]] = {}
         self._all_rows: list[dict] = []
         self._rows: list[dict] = []        # filtered and sorted
         self._page = 0
@@ -82,37 +117,45 @@ class ReviewWindow(QMainWindow):
         layout.setSpacing(0)
 
         bar = QWidget()
-        bar.setStyleSheet("background: #d5d8dc;")
+        bar.setObjectName("review_bar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bar.setStyleSheet(BAR_STYLE)
         row = QHBoxLayout(bar)
-        row.setContentsMargins(12, 6, 12, 6)
-        row.addWidget(QLabel("Filter:"))
+        row.setContentsMargins(16, 10, 16, 10)
+        row.setSpacing(8)
+
         self._filter_combo = QComboBox()
         self._filter_combo.addItems(FILTER_TO_LABEL)
         self._filter_combo.currentTextChanged.connect(lambda _: self._apply_filter())
-        row.addWidget(self._filter_combo)
-        row.addWidget(QLabel("Search:"))
+        self._add_labeled(row, "Filter", self._filter_combo)
+
         self._search_input = QLineEdit()
-        self._search_input.setFixedWidth(180)
-        self._search_input.returnPressed.connect(self._apply_filter)
-        row.addWidget(self._search_input)
-        clear_btn = QPushButton("✕")
-        clear_btn.setFixedWidth(28)
-        clear_btn.clicked.connect(self._clear_search)
-        row.addWidget(clear_btn)
-        row.addWidget(QLabel("Sort:"))
+        self._search_input.setPlaceholderText("Search file names")
+        self._search_input.setClearButtonEnabled(True)
+        self._search_input.setFixedWidth(SEARCH_W)
+        self._search_input.textChanged.connect(lambda _: self._apply_filter())
+        self._add_labeled(row, "Search", self._search_input)
+
         self._sort_combo = QComboBox()
         self._sort_combo.addItems([SORT_NEWEST, SORT_SUSPICIOUS])
         self._sort_combo.currentTextChanged.connect(lambda _: self._apply_filter())
-        row.addWidget(self._sort_combo)
+        self._add_labeled(row, "Sort", self._sort_combo)
+
         row.addStretch(1)
-        self._btn_prev = QPushButton("‹ Prev")
+        self._btn_prev = QPushButton("\u2039  Prev")
         self._btn_prev.clicked.connect(self._prev_page)
         row.addWidget(self._btn_prev)
         self._page_label = QLabel()
+        self._page_label.setObjectName("page_label")
+        self._page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._page_label.setMinimumWidth(PAGE_LABEL_MIN_W)
         row.addWidget(self._page_label)
-        self._btn_next = QPushButton("Next ›")
+        self._btn_next = QPushButton("Next  \u203a")
         self._btn_next.clicked.connect(self._next_page)
         row.addWidget(self._btn_next)
+        for widget in (self._filter_combo, self._sort_combo, self._search_input,
+                       self._btn_prev, self._btn_next):
+            widget.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         layout.addWidget(bar)
 
         self._scroll_area = QScrollArea()
@@ -124,7 +167,8 @@ class ReviewWindow(QMainWindow):
         self._scroll_area.setWidget(self._grid_surface)
         layout.addWidget(self._scroll_area, stretch=1)
         self._tiles = TileInteraction(self._scroll_area, on_press=self._on_press,
-                                      on_drag=self._on_drag_to, rebuild=self._render)
+                                      on_drag=self._on_drag_to, rebuild=self._render,
+                                      on_double_click=lambda _: self._open_zoom())
 
         legend = QLabel(REVIEW_LEGEND)
         legend.setFont(QFont("Helvetica", 10))
@@ -135,6 +179,15 @@ class ReviewWindow(QMainWindow):
         self.setStatusBar(self._statusbar)
         QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo)
         self._set_sort_enabled()
+
+    @staticmethod
+    def _add_labeled(row: QHBoxLayout, text: str, widget: QWidget):
+        """A quiet label and its control, with a gap before the next group."""
+        label = QLabel(text)
+        label.setObjectName("bar_label")
+        row.addWidget(label)
+        row.addWidget(widget)
+        row.addSpacing(GROUP_GAP)
 
     # ── Data ──────────────────────────────────────────────────────────────────
 
@@ -188,7 +241,7 @@ class ReviewWindow(QMainWindow):
         self._render()
         self._update_status()
 
-    def _scores(self) -> dict[int, tuple[float, float]]:
+    def _scores(self) -> dict[int, tuple[float, dict[str, float]]]:
         if not self._score_cache:
             try:
                 self._score_cache = score_labeled_frames(self._db_path, self._model_path)
@@ -200,10 +253,6 @@ class ReviewWindow(QMainWindow):
         enabled = bool(self._model_path)
         self._sort_combo.setEnabled(enabled)
         self._sort_combo.setToolTip("" if enabled else "Load a trained model to sort by score")
-
-    def _clear_search(self):
-        self._search_input.clear()
-        self._apply_filter()
 
     # ── Pages ─────────────────────────────────────────────────────────────────
 
@@ -246,9 +295,10 @@ class ReviewWindow(QMainWindow):
     def _row_to_result(self, row: dict) -> FrameResult:
         label = row["label"]
         score = self._score_cache.get(row["id"])
+        probs = [score[1].get(name, 0.0) for name in LABEL_NAMES] if score else None
         return FrameResult(
             path=row["filename"], captured_at=row.get("captured_at", ""),
-            pred_label=label, prob_ad=score[1] if score else None, probs=None,
+            pred_label=label, prob_ad=probs[0] if probs else None, probs=probs,
             uncertain=False, fsm_action=None, relabeled=label is not None, user_label=label,
         )
 
@@ -280,7 +330,7 @@ class ReviewWindow(QMainWindow):
             tile.show()
             self._tiles_shown.append(tile)
 
-        self._page_label.setText(f"Page {self._page + 1}/{self._total_pages()}")
+        self._page_label.setText(f"Page {self._page + 1} of {self._total_pages()}")
         self._btn_prev.setEnabled(self._page > 0)
         self._btn_next.setEnabled(self._page < self._total_pages() - 1)
 
@@ -344,11 +394,13 @@ class ReviewWindow(QMainWindow):
     # ── Zoom ──────────────────────────────────────────────────────────────────
 
     def _open_zoom(self):
-        keys = self._visible_keys()
-        if self._sel.anchor not in keys:
+        """Zoom on the anchor frame, with every frame the filter shows (not just
+        this page) to step through with the arrow keys."""
+        paths = [r["filename"] for r in self._rows]
+        if self._sel.anchor not in paths:
             return
-        items = self._visible_items()
-        zoom = ZoomWindow(items, keys.index(self._sel.anchor), parent=self)
+        items = [self._row_to_result(r) for r in self._rows]
+        zoom = ZoomWindow(items, paths.index(self._sel.anchor), parent=self)
         zoom.relabeled.connect(lambda idx, label: self._on_zoom_relabel(items, idx, label))
         zoom.deleted.connect(lambda idx: self._on_zoom_delete(items, idx))
         zoom.navigated.connect(self._on_zoom_navigate)
@@ -356,12 +408,15 @@ class ReviewWindow(QMainWindow):
         zoom.exec()
 
     def _on_zoom_navigate(self, result: FrameResult):
-        """Keep the grid's selection on the frame the zoom view shows."""
-        keys = self._visible_keys()
+        """Keep the grid on the frame the zoom view shows: its page, selected."""
+        paths = [r["filename"] for r in self._rows]
         self._sel.clear()
-        if result.path in keys:
+        if result.path in paths:
+            self._page = paths.index(result.path) // self._page_size()
+            keys = self._visible_keys()
             self._sel.click(keys.index(result.path), keys)
         self._render()
+        self._update_status()
 
     def _on_zoom_relabel(self, items: list[FrameResult], idx: int, label: str):
         if 0 <= idx < len(items):

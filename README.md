@@ -78,8 +78,17 @@ so you can label while the app keeps capturing or monitoring. Set the filter to
 
 You can select multiple frames and label them at once: click one, then
 shift-click or drag to select a run; ⌘-click adds or removes single frames.
+Double-click a frame (or press `Z`) to see it full size; the arrow keys step
+through frames and the label keys work there too.
 Aim for at least a few
 hundred labeled frames across `ad` and `content` before training.
+
+Once you have a model, **Sort: Suspicious first** puts the frames the model
+most disagrees with at the top, to catch labeling mistakes. Each frame's
+footer shows `P(your label)=X%`: how likely the model thought your label was,
+from cross-validation, so it wasn't grading frames it had learned from. Frames
+labeled since the model was trained have no score yet and come last; retrain
+to include them.
 
 ### 5. Train a model
 
@@ -103,6 +112,10 @@ few seconds, tagged *saved* in the grid). Both switches are also in the
 - Green border = content (unmuted)
 - Red border = ad (muted)
 - Orange border = uncertain — the model isn't confident
+- The footer reads `P(content)=97%`: the model's probability for the label the
+  tile shows. That's its prediction, or your label once you've labeled the
+  frame, so `P(content)=3%` on a frame you labeled content means the model
+  strongly disagrees.
 - Click any thumbnail and press `A/C/N/X` to correct a mistake; corrected
   frames are saved for the next retraining run. Shift-click or drag to select
   a run of frames, in time order; ⌘-click adds or removes one.
@@ -237,6 +250,11 @@ always uses the default CLI options. Its output goes to
 `~/Library/Logs/Hush.log`, which is overwritten on each launch. Look there if
 the app quits right after you open it.
 
+If something goes wrong while Hush is running, it shows a **Hush hit an
+error** dialog and keeps going. That's a bug: click **Show Details** and copy
+the traceback into a report. If the same error keeps happening, the open
+dialog counts the repeats instead of opening new ones.
+
 ### Extension popup
 
 Click the Hush icon to see: connection status, current mode, capture interval,
@@ -282,6 +300,7 @@ hush/
 │   ├── model_browser.py      Model browser UI
 │   ├── mute_fsm.py           Mute state machine
 │   ├── monitor_session.py    Monitoring and corrections, shared by the desktop and the phone
+│   ├── error_report.py       Shows unexpected errors instead of quitting
 │   ├── toggle_switch.py      The on/off switches in the header
 │   ├── grid_widgets.py       Frame tiles, the zoom view, click and drag handling
 │   ├── review_window.py      The Review window: browse and label saved frames
@@ -303,6 +322,6 @@ hush/
 .venv/bin/python -m pytest tests/ -v
 ```
 
-579 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
+594 tests covering: server endpoints, phone remote, WebSocket protocol, resilience/backoff,
 frame pipeline, model loading, training, bulk capture, model browser, mute FSM,
 selection, database operations, and sandbox isolation.
